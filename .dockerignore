@@ -1,0 +1,12 @@
+.env
+.git
+.venv
+__pycache__
+.pytest_cache
+data
+tests
+kb
+knowledge_base
+knowledge-base.zip
+cache
+rag_core/cache

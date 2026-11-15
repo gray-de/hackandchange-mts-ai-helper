@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+# База знаний и всё, что из неё получено, нельзя публиковать в открытых репозиториях
+kb/
+knowledge_base/
+knowledge-base.zip
+cache/
+rag_core/cache/
+*.index
+*.npz

@@ -1,3 +1,13 @@
+# веб-часть
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+pydantic==2.11.4
+pydantic-settings==2.9.1
+SQLAlchemy==2.0.40
+asyncpg==0.30.0
+alembic==1.15.2
+python-dotenv==1.1.1
+# ядро консультанта (версии из rag_core/requirements.txt)
 httpx==0.28.1
 numpy==2.2.6
 bm25s==0.3.16

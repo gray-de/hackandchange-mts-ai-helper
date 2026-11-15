@@ -1,0 +1,44 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-energybot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-energybot}
+      POSTGRES_DB: ${POSTGRES_DB:-energybot}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Только с вашего компьютера: нужно, чтобы запускать uvicorn вне Docker
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Внутри compose БД доступна по имени сервиса «db»
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-energybot}:${POSTGRES_PASSWORD:-energybot}@db:5432/${POSTGRES_DB:-energybot}
+      KB_PATH: /srv/kb/knowledge-base.zip
+      CACHE_DIR: /srv/cache
+      LEADS_TXT_PATH: /srv/data/leads.txt
+    volumes:
+      - ./kb:/srv/kb:ro          # сюда кладём knowledge-base.zip (в Git не попадает)
+      - ./data:/srv/data         # leads.txt
+      - ragcache:/srv/cache      # кэш эмбеддингов, переживает перезапуск
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  ragcache:
