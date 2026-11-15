@@ -66,8 +66,8 @@ def user_text(messages: list[Message]) -> str:
     return "\n".join(m.content for m in messages if m.role == "user")
 
 
-def ctx_query(messages: list[Message]) -> str:
-    """Q_ctx: все реплики клиента и последний вопрос ассистента (до 800 символов)."""
+def ctx_parts(messages: list[Message]) -> tuple[str, str]:
+    """Части Q_ctx по отдельности: реплики клиента и последний вопрос ассистента."""
     question = ""
     for m in reversed(messages):
         if m.role == "assistant":
@@ -75,7 +75,13 @@ def ctx_query(messages: list[Message]) -> str:
             asked = [s for s in sentences if s.endswith("?")]
             question = asked[-1] if asked else ""
             break
-    text = user_text(messages) + (f"\n{question}" if question else "")
+    return user_text(messages), question
+
+
+def ctx_query(messages: list[Message]) -> str:
+    """Q_ctx: все реплики клиента и последний вопрос ассистента (до 800 символов)."""
+    replies, question = ctx_parts(messages)
+    text = replies + (f"\n{question}" if question else "")
     return text[-CTX_LIMIT:]
 
 

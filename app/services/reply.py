@@ -18,7 +18,10 @@ def jsonable(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False, default=_json_default))
 
 
-_KNOWN_DEBUG_KEYS = {"q_last", "q_ctx", "reason", "missing_slots", "sources", "products", "timings_ms"}
+_KNOWN_DEBUG_KEYS = {
+    "q_last", "q_ctx", "q_user", "q_ask", "reason", "missing_slots",
+    "sources", "products", "timings_ms",
+}
 
 
 def build_debug(reply: Any, latency_ms: float) -> dict:
@@ -33,6 +36,7 @@ def build_debug(reply: Any, latency_ms: float) -> dict:
             "line_end": s.line_end,
             "score": s.score,
             "used": s.used,
+            "text": getattr(s, "text", ""),
         }
         for s in reply.sources
     ]
@@ -45,6 +49,8 @@ def build_debug(reply: Any, latency_ms: float) -> dict:
             "tokens": dict(reply.tokens or {}),
             "q_last": raw.get("q_last"),
             "q_ctx": raw.get("q_ctx"),
+            "q_user": raw.get("q_user"),
+            "q_ask": raw.get("q_ask"),
             "reason": raw.get("reason"),
             "missing_slots": [str(x) for x in raw.get("missing_slots") or []],
             "sources": sources,

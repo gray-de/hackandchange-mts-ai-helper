@@ -453,6 +453,73 @@ const scenarios = [
   },
 
   {
+    name: 'Запрос для поиска разложен на реплики и вопрос консультанта',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      // Сервер присылает запрос по частям: из чего он склеен, видно сразу.
+      fakeReplies(w, [{
+        text: 'Счётчики проверяются по профилю нагрузки.',
+        mode: 'ANSWER',
+        debug: {
+          q_last: 'А если два счётчика?',
+          q_ctx: 'Выросли счета за свет\nА если два счётчика?\nПодскажите, какой у вас тариф?',
+          q_user: 'Выросли счета за свет\nА если два счётчика?',
+          q_ask: 'Подскажите, какой у вас тариф?',
+        },
+      }]);
+      await ask(w, 'А если два счётчика?');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-part'), 'части запроса');
+
+      const roles = [...body.querySelectorAll('.q-part-label')]
+        .map((node) => node.textContent.trim());
+      check(roles.length === 2, `частей ${roles.length}: ${JSON.stringify(roles)}`);
+      check(roles[0] === 'Ваши реплики', `первая часть: «${roles[0]}»`);
+      check(roles[1] === 'Вопрос консультанта', `вторая часть: «${roles[1]}»`);
+
+      const parts = [...body.querySelectorAll('.q-part')].map((node) => node.textContent);
+      check(parts[0].includes('Выросли счета за свет'), 'в репликах нет первой фразы');
+      check(parts[1].includes('какой у вас тариф'), 'в вопросе консультанта нет текста');
+    },
+  },
+
+  {
+    name: 'У документа видно фрагмент, из которого взят ответ',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Сколько стоит солнечная станция');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.src-text'), 'текст фрагмента');
+
+      const excerpts = [...body.querySelectorAll('.src-text')];
+      check(excerpts.length > 0, 'ни у одного документа нет фрагмента');
+      check(
+        excerpts[0].textContent.trim().length > 20,
+        'фрагмент подозрительно короткий',
+      );
+
+      const full = body.querySelector('.src-full pre');
+      check(full, 'длинный фрагмент нечем раскрыть');
+      check(
+        full.textContent.length > excerpts[0].textContent.length,
+        'в раскрытом виде тот же обрезанный текст',
+      );
+    },
+  },
+
+  {
     name: 'Ошибка сервера читается по-человечески',
     async run(base) {
       const w = await openReadyPage(base);

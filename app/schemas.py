@@ -26,6 +26,7 @@ class SourceOut(BaseModel):
     line_end: int
     score: float | None = None
     used: bool
+    text: str | None = None    # сам фрагмент, чтобы в отладке было видно, что нашлось
 
 
 class DebugInfo(BaseModel):
@@ -36,6 +37,8 @@ class DebugInfo(BaseModel):
     tokens: dict[str, int] = {}
     q_last: str | None = None              # поисковые запросы
     q_ctx: str | None = None
+    q_user: str | None = None              # из чего собран Q_ctx: реплики клиента
+    q_ask: str | None = None               #   и последний вопрос ассистента
     reason: str | None = None              # почему выбран режим
     missing_slots: list[str] = []
     sources: list[SourceOut] = []
