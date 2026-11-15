@@ -141,7 +141,7 @@
 
     session: (id) => request(`/api/sessions/${encodeURIComponent(id)}`),
 
-    lead: (sessionId, { phone, name, company, region }) =>
+    lead: (sessionId, { phone, name, company }) =>
       request('/api/leads', {
         method: 'POST',
         body: {
@@ -149,7 +149,6 @@
           phone,
           name: name || null,
           company: company || null,
-          region: region || null,
         },
       }),
   };
@@ -410,12 +409,13 @@
     form.noValidate = true;
 
     // Достаточно одного контакта — телефона. Имя и компанию можно не указывать
-    // (ответ организаторов на вебинаре, п. 15).
+    // (ответ организаторов на вебинаре, п. 15). Регион в форме не спрашиваем:
+    // в заявке его нет, а если человек назовёт его в разговоре, он попадёт
+    // в резюме для менеджера.
     form.append(
       field('tel', 'Телефон', 'tel', '+7 900 000-00-00', true),
       field('name', 'Имя', 'name', 'Как к вам обращаться', false),
       field('company', 'Компания', 'company', 'Название компании', false),
-      field('region', 'Регион', 'text', 'Город или область', false),
     );
 
     const actions = document.createElement('div');
@@ -458,7 +458,6 @@
           phone,
           name: form.querySelector('#lead-name').value.trim(),
           company: form.querySelector('#lead-company').value.trim(),
-          region: form.querySelector('#lead-region').value.trim(),
         });
         state.leadDone = true;
         holder.replaceChildren(leadDone(data.summary));
