@@ -19,6 +19,9 @@
 ответ. Поэтому он ставит не только балл, но и говорит, что чинить: поиск, подсказку
 модели, правила выбора режима или саму базу знаний.
 
+Проверки, которые считает скрипт, а не модель: длина ответа, служебные слова на экране,
+режим ответа. Их не надо ни у кого спрашивать — они считаются точно и бесплатно.
+
     python eval/evaluate.py                  # все пары из cases/
     python eval/evaluate.py --repeat 3       # три прогона, видно разброс
     python eval/evaluate.py --only 16,17     # только выбранные
@@ -47,6 +50,7 @@ import re
 import statistics
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -123,6 +127,8 @@ JUDGE_PROMPT = """Ты оцениваешь ответ ИИ-консультан
 Найденные куски базы знаний:
 {chunks}
 
+Режим, который выбрала система: {mode} — {mode_means}
+
 Эталонный ответ:
 {reference}
 
@@ -146,6 +152,15 @@ BLAME_LABEL = {
     "режим": "Режим ответа",
     "данные": "База знаний",
     "нет": "В порядке",
+}
+
+# Что означает режим — судье нужно это знать, чтобы судить о его уместности.
+MODE_MEANS = {
+    "ANSWER": "система решила, что отвечает по делу",
+    "CLARIFY": "система решила, что данных мало, и задаёт уточняющий вопрос",
+    "HANDOFF": "система решила, что вопрос не её и передаёт специалисту",
+    "ABSTAIN": "система решила, что в базе знаний ответа нет",
+    "ERROR": "система не смогла получить ответ у модели",
 }
 
 
@@ -227,6 +242,8 @@ class Judge:
 
         self.ready = bool(JUDGE_BASE_URL and JUDGE_API_KEY and JUDGE_MODEL)
         self.calls = 0
+        self.failed = 0
+        self.last_raw = ""
         self.prompt_tokens = 0
         self.completion_tokens = 0
         if not self.ready:
@@ -241,36 +258,55 @@ class Judge:
         )
         self._client = LLMClient(judge_cfg)
 
-    def _ask(self, prompt: str) -> dict:
+    def _ask(self, prompt: str, attempts: int = 2) -> dict:
+        """Спрашивает судью. Пустой или неразборчивый ответ — повод повторить.
+
+        Судья отвечает медленно и иногда обрывается. Один повтор заметно
+        повышает долю оценённых пар и ничего не стоит, когда всё и так хорошо.
+        """
         if not self.ready:
             return {}
-        self.calls += 1
-        try:
-            text, usage = self._client.chat(
-                [{"role": "user", "content": prompt}], 1500, 0.0,
-            )
-        except Exception as exc:  # сбой судьи не должен ронять прогон
-            log.warning("Судья не ответил: %s", type(exc).__name__)
-            return {}
-        self.prompt_tokens += int(usage.get("prompt", 0) or 0)
-        self.completion_tokens += int(usage.get("completion", 0) or 0)
-        return _extract_json(text)
+        for attempt in range(attempts):
+            self.calls += 1
+            try:
+                text, usage = self._client.chat(
+                    [{"role": "user", "content": prompt}], 1500, 0.0,
+                )
+            except Exception as exc:  # сбой судьи не должен ронять прогон
+                log.warning("Судья не ответил (%d из %d): %s",
+                            attempt + 1, attempts, type(exc).__name__)
+                continue
+            self.prompt_tokens += int(usage.get("prompt", 0) or 0)
+            self.completion_tokens += int(usage.get("completion", 0) or 0)
+            verdict = _extract_json(text)
+            if verdict:
+                return verdict
+            log.warning("Судья ответил не по форме (%d из %d)", attempt + 1, attempts)
+            self.last_raw = (text or "")[:400]
+        self.failed += 1
+        return {}
 
     def score(self, question: str, reference: str, candidate: str,
-              query: str, chunks: list[dict]) -> dict:
+              query: str, chunks: list[dict], mode: str = "") -> dict:
         """Один разбор: балл, объяснение, что чинить и какие куски пригодились."""
         verdict = self._ask(JUDGE_PROMPT.format(
             anchors=SCORE_ANCHORS,
             question=question,
             query=query or "(запрос не сохранён)",
             chunks=_format_chunks(chunks),
+            mode=mode or "не указан",
+            mode_means=MODE_MEANS.get(mode, "система не сообщила"),
             reference=reference or "(эталона нет)",
             candidate=candidate,
         ))
+        if not verdict:
+            return {"score": None, "judged": False,
+                    "why": "судья не ответил после повтора"}
         try:
             score = float(verdict.get("score"))
         except (TypeError, ValueError):
-            return {"score": None, "judged": False}
+            return {"score": None, "judged": False,
+                    "why": "судья вернул ответ без балла"}
 
         blame = str(verdict.get("blame") or "").strip().lower()
         # Номера кусков приходят как числа или как строки, приводим к числам.
@@ -313,61 +349,98 @@ def _format_chunks(sources: list[dict]) -> str:
 
 # ---------------------------------------------------------------- прогон
 
-def run_once(engine, questions: list[tuple[str, str]]) -> dict[str, dict]:
-    """Один прогон набора: ответ плюс полный след поиска по каждому вопросу."""
+def parallel_map(func, items: list, workers: int) -> list:
+    """Применяет функцию к каждому элементу одновременно, сохраняя порядок.
+
+    Потоки, а не процессы: ядро почти всё время ждёт сеть, поэтому потоки
+    дают ускорение, а память не копируется. Ошибка одного элемента не мешает
+    остальным — на её месте окажется None.
+    """
+    if workers <= 1 or len(items) <= 1:
+        return [func(item) for item in items]
+
+    results: list = [None] * len(items)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(func, item): index for index, item in enumerate(items)}
+        for future in as_completed(futures):
+            index = futures[future]
+            try:
+                results[index] = future.result()
+            except Exception as exc:
+                log.warning("Элемент %d не обработан: %s", index, type(exc).__name__)
+    return results
+
+
+def answer_one(engine, case: tuple[str, str]) -> dict:
+    """Один вопрос: ответ ядра и полный след поиска."""
     import dialog
 
-    results: dict[str, dict] = {}
-    for qid, question in questions:
-        started = time.perf_counter()
-        record: dict = {
-            "id": qid,
-            "question": question,
-            "multi_turn": has_dialog_markers(question),
-        }
-        try:
-            reply = engine.reply(dialog.parse(question), debug=True)
-        except Exception as exc:
-            log.warning("Вопрос %s: ошибка %s", qid, type(exc).__name__)
-            record.update({
-                "answer": "",
-                "error": type(exc).__name__,
-                "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-            })
-            results[qid] = record
-            continue
-
-        info = reply.debug or {}
-        # Куски берём из reply.sources: в debug.sources лежат уже готовые строки.
-        sources = []
-        for source in reply.sources or []:
-            sources.append({
-                "chunk_id": source.chunk_id,
-                "doc": source.doc,
-                "path": " › ".join(source.path or []),
-                "lines": f"{source.line_start}-{source.line_end}",
-                "score": source.score,
-                "used": bool(source.used),
-                "text": source.text or "",
-            })
-
+    qid, question = case
+    started = time.perf_counter()
+    record: dict = {
+        "id": qid,
+        "question": question,
+        "multi_turn": has_dialog_markers(question),
+    }
+    try:
+        reply = engine.reply(dialog.parse(question), debug=True)
+    except Exception as exc:
+        log.warning("Вопрос %s: ошибка %s", qid, type(exc).__name__)
         record.update({
-            "answer": reply.text,
-            "mode": reply.mode,
-            "products": list(reply.products or []),
-            "reason": info.get("reason"),
-            "q_last": info.get("q_last"),
-            "q_ctx": info.get("q_ctx"),
-            "missing_slots": list(info.get("missing_slots") or []),
-            "suggest_lead": bool(reply.suggest_lead),
-            "timings_ms": dict(reply.timings_ms or {}),
-            "tokens": dict(reply.tokens or {}),
+            "answer": "",
+            "error": type(exc).__name__,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-            "sources": sources,
         })
-        results[qid] = record
-        log.info("Вопрос %s: %s, %d символов, %.1f с",
-                 qid, reply.mode, len(reply.text or ""), record["elapsed_ms"] / 1000)
+        return record
+
+    info = reply.debug or {}
+    # Куски берём из reply.sources: в debug.sources лежат уже готовые строки.
+    sources = []
+    for source in reply.sources or []:
+        sources.append({
+            "chunk_id": source.chunk_id,
+            "doc": source.doc,
+            "path": " › ".join(source.path or []),
+            "lines": f"{source.line_start}-{source.line_end}",
+            "score": source.score,
+            "used": bool(source.used),
+            "text": source.text or "",
+        })
+
+    record.update({
+        "answer": reply.text,
+        "mode": reply.mode,
+        "products": list(reply.products or []),
+        "reason": info.get("reason"),
+        "q_last": info.get("q_last"),
+        "q_ctx": info.get("q_ctx"),
+        "missing_slots": list(info.get("missing_slots") or []),
+        "suggest_lead": bool(reply.suggest_lead),
+        "timings_ms": dict(reply.timings_ms or {}),
+        "tokens": dict(reply.tokens or {}),
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+        "sources": sources,
+    })
+    log.info("Вопрос %s: %s, %d символов, %.1f с",
+             qid, reply.mode, len(reply.text or ""), record["elapsed_ms"] / 1000)
+    return record
+
+
+def run_once(engine, questions: list[tuple[str, str]],
+             references: dict[str, str] | None = None,
+             workers: int = 1) -> dict[str, dict]:
+    """Один прогон набора: ответ плюс полный след поиска по каждому вопросу."""
+    references = references or {}
+
+    raw = parallel_map(lambda case: answer_one(engine, case), questions, workers)
+    results: dict[str, dict] = {}
+    for case, record in zip(questions, raw):
+        if record is not None:
+            results[case[0]] = record
+
+    # Проверки скриптом считаем после прогона: для них нужен эталон.
+    for qid, record in results.items():
+        record["checks"] = script_checks({**record, "reference": references.get(qid, "")})
     return results
 
 
@@ -394,6 +467,49 @@ def retrieval_metrics(record: dict) -> dict:
         "first_hit": first,
         "hit_rate": 1 if first else 0,
         "mrr": round(1 / first, 3) if first else 0.0,
+    }
+
+
+# ---------------------------------------------------------------- проверки скриптом
+
+MAX_WORDS = 150          # требование кейса, п. 117: не более 150 слов, кроме резюме
+FORBIDDEN_WORDS = (
+    "фрагмент", "фрагменты", "фрагментов",
+    "чанк", "чанки", "база знаний", "базе знаний",
+    "system prompt", "системный промпт",
+)
+WORD_RE = re.compile(r"[\w\-]+", re.U)
+
+
+def answer_words(text: str) -> int:
+    """Сколько слов в ответе. Числа и дефисные слова считаются за слово."""
+    return len(WORD_RE.findall(text or ""))
+
+
+def script_checks(record: dict) -> dict:
+    """Проверки, которые считает скрипт: их не надо спрашивать у модели.
+
+    Длина — требование кейса. Служебные слова — их не должно быть на экране
+    у клиента. Длина эталона нужна для сравнения: если наш ответ длиннее
+    в полтора раза, это повод посмотреть, не растекаемся ли мы мыслью.
+    """
+    answer = record.get("answer") or ""
+    reference = record.get("reference") or ""
+    words = answer_words(answer)
+
+    lowered = answer.lower()
+    found = [word for word in FORBIDDEN_WORDS if word in lowered]
+
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if s]
+    questions_in_answer = sum(1 for s in sentences if s.rstrip().endswith("?"))
+
+    return {
+        "words": words,
+        "reference_words": answer_words(reference) if reference else None,
+        "over_limit": words > MAX_WORDS,
+        "forbidden": found,
+        "questions": questions_in_answer,
+        "empty": not answer.strip(),
     }
 
 
@@ -453,11 +569,16 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
             "extra": attempts[0].get("judge", {}).get("extra", []),
             "errors": attempts[0].get("judge", {}).get("errors", []),
             "blame": attempts[0].get("judge", {}).get("blame", ""),
+            "blame_check": "",
             "fix": attempts[0].get("judge", {}).get("fix", []),
             "relevant_chunks": attempts[0].get("judge", {}).get("relevant_chunks", []),
             "sources": attempts[0].get("sources", []),
             "retrieval": first.get("retrieval", {}),
+            "checks": first.get("checks", {}),
         }
+        # Сверяем слово судьи с тем, что видно по данным: если он говорит «поиск»,
+        # а нужный кусок был первым, — он, скорее всего, ошибся.
+        item["blame_check"] = _verify_blame(item)
         items.append(item)
 
     scores = [i["score"] for i in items if isinstance(i["score"], (int, float))]
@@ -489,7 +610,14 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         "retrieval_first_hit_avg": round(statistics.mean(firsts), 2) if firsts else None,
         "multi_turn": sum(1 for i in items if i["multi_turn"]),
         "errors": sum(1 for i in items if i.get("error")),
+        "checks": _checks_summary(items),
+        "unscored": [i["id"] for i in items if i.get("score") is None],
+        "judge_failed": judge.failed,
         "blame": _blame_counts(items),
+        "blame_doubts": [
+            {"id": i["id"], "reason": i["blame_check"]}
+            for i in items if i.get("blame_check")
+        ],
         "fixes": _collect_fixes(items),
         "judge_calls": judge.calls,
         "judge_tokens": {
@@ -498,6 +626,60 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         },
     }
     return {"meta": meta, "summary": summary, "items": items}
+
+
+def _verify_blame(item: dict) -> str:
+    """Проверяет слово судьи по цифрам: пустая строка — согласны, иначе причина.
+
+    Судья видит данные, но ошибается регулярно. Здесь ловятся два явных
+    противоречия, которые видно по цифрам без всякой модели.
+    """
+    blame = item.get("blame") or ""
+    retrieval = item.get("retrieval") or {}
+    if not retrieval:
+        return ""
+
+    hit = retrieval.get("hit_rate")
+    first = retrieval.get("first_hit")
+
+    if blame == "поиск" and hit == 1 and first == 1:
+        return "судья винит поиск, но нужный кусок был первым"
+    if blame == "ответ" and hit == 0:
+        return "судья винит модель, но нужных кусков не нашлось вовсе"
+
+    score = item.get("score")
+    if blame == "нет" and isinstance(score, (int, float)):
+        if score < 0.35:
+            return "судья говорит «в порядке», но балл низкий"
+        if score < 0.75 and item.get("missing"):
+            return "судья говорит «в порядке», но перечислил нехватку"
+    return ""
+
+
+def _checks_summary(items: list[dict]) -> dict:
+    """Сводка проверок, посчитанных скриптом."""
+    rows = [i["checks"] for i in items if i.get("checks")]
+    if not rows:
+        return {}
+    words = [r["words"] for r in rows]
+    over = [i["id"] for i in items
+            if i.get("checks") and i["checks"].get("over_limit")]
+    forbidden = [i["id"] for i in items
+                 if i.get("checks") and i["checks"].get("forbidden")]
+    empty = [i["id"] for i in items if i.get("checks") and i["checks"].get("empty")]
+    longer = []
+    for item in items:
+        check = item.get("checks") or {}
+        if check.get("reference_words") and check["words"] > check["reference_words"] * 1.5:
+            longer.append(item["id"])
+    return {
+        "words_avg": round(statistics.mean(words), 1) if words else None,
+        "words_max": max(words) if words else None,
+        "over_limit": over,
+        "forbidden": forbidden,
+        "empty": empty,
+        "longer_than_reference": longer,
+    }
 
 
 def _blame_counts(items: list[dict]) -> dict[str, int]:
@@ -561,6 +743,34 @@ def write_markdown(report: dict, path: Path) -> None:
     add(f"| Разброс между прогонами | {_fmt(summary['mean_spread'])} | меньше — стабильнее |")
     add("")
 
+    unscored = summary.get("unscored") or []
+    if unscored:
+        add(f"**Без оценки остались вопросы: {_ids_or_none(unscored)}.** "
+            f"Судья не ответил даже после повтора. На средний балл они не влияют, "
+            f"но и не улучшают картину — их стоит перепроверить отдельно.")
+        add("")
+
+    checks = summary.get("checks") or {}
+    if checks:
+        add("## Проверки скриптом")
+        add("")
+        add("Здесь модель не спрашивают: длину, пустые ответы и служебные слова")
+        add("считает сам скрипт, поэтому эти цифры точные.")
+        add("")
+        add("| Проверка | Значение | Что значит |")
+        add("|---|---|---|")
+        add(f"| Слов в ответе, в среднем | {_fmt(checks.get('words_avg'), 1)} | "
+            f"предел по условию кейса — {MAX_WORDS}, кроме резюме заявки |")
+        add(f"| Самое длинное | {_fmt(checks.get('words_max'))} | самый длинный ответ набора |")
+        add(f"| Длиннее предела | {_ids_or_none(checks.get('over_limit'))} | "
+            f"эти ответы нарушают требование |")
+        add(f"| Служебные слова | {_ids_or_none(checks.get('forbidden'))} | "
+            f"«фрагмент», «база знаний» и подобное не должны видеть клиента |")
+        add(f"| Пустые ответы | {_ids_or_none(checks.get('empty'))} | ответ не получился |")
+        add(f"| В полтора раза длиннее эталона | {_ids_or_none(checks.get('longer_than_reference'))} | "
+            f"возможно, растеклись мыслью |")
+        add("")
+
     add("## Точность поиска")
     add("")
     add("| Показатель | Значение | Что значит |")
@@ -593,6 +803,16 @@ def write_markdown(report: dict, path: Path) -> None:
             add(f"| {BLAME_LABEL.get(name, name)} | {count} | {meaning.get(name, '')} |")
         add("")
 
+    doubts = summary.get("blame_doubts") or []
+    if doubts:
+        add("## Где судья, возможно, ошибся")
+        add("")
+        add("Здесь слово судьи расходится с цифрами. Проверьте эти пары глазами:")
+        add("")
+        for doubt in doubts:
+            add(f"- Вопрос {doubt['id']}: {doubt['reason']}")
+        add("")
+
     fixes = summary.get("fixes") or []
     if fixes:
         add("## Что предлагает судья")
@@ -608,21 +828,25 @@ def write_markdown(report: dict, path: Path) -> None:
 
     add("## По вопросам")
     add("")
-    add("| Вопрос | Балл | Режим | Нужных кусков | Первый нужный | Чинить | Время |")
-    add("|---|---|---|---|---|---|---|")
+    add("| Вопрос | Балл | Режим | Слов | Нужных кусков | Первый нужный | Чинить | Время |")
+    add("|---|---|---|---|---|---|---|---|")
     for item in items:
         retrieval = item["retrieval"] or {}
+        check = item.get("checks") or {}
         mark = "да" if item["multi_turn"] else ""
         number = f"{item['id']}{'*' if mark else ''}"
         precision = retrieval.get("relevant")
         total = retrieval.get("chunks")
         share = f"{precision}/{total}" if total else "—"
+        words = check.get("words")
+        words_cell = f"{words}!" if check.get("over_limit") else _fmt(words)
         add(f"| {number} | {_fmt(item['score'])} | {item['mode'] or '—'} | "
-            f"{share} | {_fmt(retrieval.get('first_hit'))} | "
+            f"{words_cell} | {share} | {_fmt(retrieval.get('first_hit'))} | "
             f"{BLAME_LABEL.get(item.get('blame'), '—') if item.get('blame') else '—'} | "
             f"{_fmt((item['elapsed_ms'] or 0) / 1000, 1)} с |")
     add("")
-    add("Значком `*` отмечены вопросы с контекстом диалога.")
+    add(f"Значком `*` отмечены вопросы с контекстом диалога, `!` — ответ длиннее "
+        f"{MAX_WORDS} слов.")
     add("")
 
     weak = [i for i in items if isinstance(i["score"], (int, float)) and i["score"] < 0.45]
@@ -706,6 +930,13 @@ def _pct(value) -> str:
     return "—" if value is None else f"{value * 100:.0f}%"
 
 
+def _ids_or_none(ids) -> str:
+    """Список номеров вопросов строкой или прочерк, если список пуст."""
+    if not ids:
+        return "нет"
+    return ", ".join(str(x) for x in ids)
+
+
 def write_answers_csv(items: list[dict], path: Path) -> None:
     with io.open(path, "w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, quoting=csv.QUOTE_ALL, lineterminator="\n")
@@ -725,6 +956,8 @@ def main() -> int:
     parser.add_argument("--repeat", type=int, default=1, help="сколько прогонов на вопрос")
     parser.add_argument("--limit", type=int, default=0, help="взять первые N вопросов")
     parser.add_argument("--only", default="", help="id через запятую")
+    parser.add_argument("--workers", type=int, default=8,
+                        help="сколько пар проверять одновременно (1 — по одной)")
     parser.add_argument("--no-judge", action="store_true",
                         help="без оценок, только след поиска")
     parser.add_argument("--no-chunks", action="store_true",
@@ -771,25 +1004,38 @@ def main() -> int:
     log.info("Загрузка базы знаний…")
     engine.load(str(args.kb))
 
+    workers = args.workers if args.workers > 0 else min(8, max(1, len(cases)))
+    started_all = time.perf_counter()
+    log.info("Вопросов: %d, одновременно: %d", len(cases), workers)
+
     runs: list[dict[str, dict]] = []
     for attempt in range(1, args.repeat + 1):
         log.info("Прогон %d из %d", attempt, args.repeat)
-        runs.append(run_once(engine, questions))
+        runs.append(run_once(engine, questions, references, workers))
+        log.info("Прогон %d готов за %.0f с", attempt, time.perf_counter() - started_all)
 
     # Один запрос к судье на пару: он видит вопрос, запрос, куски и ответ сразу.
     # Так он может сказать, что именно чинить, а не только поставить балл.
     if not args.no_judge:
-        log.info("Оценка ответов…")
-        for index, run in enumerate(runs):
-            for qid, record in run.items():
-                if not record.get("answer"):
-                    continue
-                record["judge"] = judge.score(
-                    record["question"], references.get(qid, ""), record["answer"],
-                    record.get("q_ctx") or record.get("q_last") or "",
-                    [] if args.no_chunks else (record.get("sources") or []),
-                )
-            log.info("Оценён прогон %d из %d", index + 1, len(runs))
+        log.info("Оценка ответов: %d пар, одновременно %d…",
+                 sum(len(r) for r in runs), workers)
+
+        def judge_one(pair: tuple[dict, str, dict]) -> tuple[dict, dict]:
+            run, qid, record = pair
+            if not record.get("answer"):
+                return record, {}
+            return record, judge.score(
+                record["question"], references.get(qid, ""), record["answer"],
+                record.get("q_ctx") or record.get("q_last") or "",
+                [] if args.no_chunks else (record.get("sources") or []),
+                record.get("mode") or "",
+            )
+
+        tasks = [(run, qid, record) for run in runs for qid, record in run.items()]
+        for record, verdict in parallel_map(judge_one, tasks, workers):
+            if verdict:
+                record["judge"] = verdict
+        log.info("Оценка готова за %.0f с", time.perf_counter() - started_all)
 
     for run in runs:
         for record in run.values():

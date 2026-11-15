@@ -53,6 +53,7 @@ web/_probe.mjs
 
 # Проверка качества ядра: рабочий инструмент, к сдаче не относится.
 # Сюда же ключ судьи, если его впишут в evaluate.py, и результаты прогонов.
-eval/out/
+eval/out*/
 eval/*_local.py
 eval/.env
+eval/__pycache__/
