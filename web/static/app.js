@@ -567,13 +567,22 @@
       add(section('Не хватает данных', chips(debug.missing_slots)));
     }
 
-    // Запросы
+    // Запросы: что спросил человек и с чем система пошла в базу знаний.
+    // Подписи нужны, потому что это два разных текста, и без них непонятно, где чей.
     if (debug.q_last || debug.q_ctx) {
+      const same = !debug.q_ctx || debug.q_ctx === debug.q_last;
       const html = [];
-      if (debug.q_last) html.push(`<pre class="q">${escapeHtml(debug.q_last)}</pre>`);
-      if (debug.q_ctx && debug.q_ctx !== debug.q_last) {
-        html.push(`<pre class="q" style="margin-top:6px">${escapeHtml(debug.q_ctx)}</pre>`);
+      const label = (text) => `<div class="q-label">${escapeHtml(text)}</div>`;
+
+      if (debug.q_last) {
+        html.push(label(same ? 'Ваш вопрос — он же запрос для поиска' : 'Ваш вопрос'));
+        html.push(`<pre class="q">${escapeHtml(debug.q_last)}</pre>`);
       }
+      if (!same) {
+        html.push(label('Запрос для поиска'));
+        html.push(`<pre class="q">${escapeHtml(debug.q_ctx)}</pre>`);
+      }
+
       add(section('Запросы', html.join('')));
     }
 

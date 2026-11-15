@@ -395,6 +395,64 @@ const scenarios = [
   },
 
   {
+    name: 'В отладке подписаны вопрос человека и запрос для поиска',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      // Сервер присылает два разных текста: что написал человек и с чем система
+      // пошла в базу знаний. Без подписей это два одинаковых серых блока.
+      fakeReplies(w, [{
+        text: 'Счётчики проверяются по профилю нагрузки.',
+        mode: 'ANSWER',
+        debug: {
+          q_last: 'А если два счётчика?',
+          q_ctx: 'Выросли счета за свет\nА если два счётчика?\nУточню: какой у вас тариф?',
+        },
+      }]);
+      await ask(w, 'А если два счётчика?');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-label'), 'подписи запросов');
+
+      const labels = [...body.querySelectorAll('.q-label')]
+        .map((node) => node.textContent.trim());
+      check(labels.length === 2, `подписей ${labels.length}: ${JSON.stringify(labels)}`);
+      check(labels[0] === 'Ваш вопрос', `первая подпись: «${labels[0]}»`);
+      check(labels[1] === 'Запрос для поиска', `вторая подпись: «${labels[1]}»`);
+    },
+  },
+
+  {
+    name: 'Одинаковый запрос не дублируется',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-label'), 'подпись запроса');
+
+      const labels = [...body.querySelectorAll('.q-label')]
+        .map((node) => node.textContent.trim());
+      check(labels.length === 1, `подписей ${labels.length}: ${JSON.stringify(labels)}`);
+      check(
+        labels[0] === 'Ваш вопрос — он же запрос для поиска',
+        `подпись: «${labels[0]}»`,
+      );
+      const blocks = body.querySelectorAll('pre.q');
+      check(blocks.length === 1, `блоков с текстом ${blocks.length}, текст задвоился`);
+    },
+  },
+
+  {
     name: 'Ошибка сервера читается по-человечески',
     async run(base) {
       const w = await openReadyPage(base);

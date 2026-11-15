@@ -594,6 +594,15 @@ pre.q {
   color: var(--ink-soft);
 }
 
+/* Подпись над блоком запроса: где вопрос человека, где служебный запрос */
+.q-label {
+  margin: 12px 0 5px;
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
+.q-label:first-child { margin-top: 0; }
+
 /* ---------- Список диалогов ---------- */
 
 .session {
