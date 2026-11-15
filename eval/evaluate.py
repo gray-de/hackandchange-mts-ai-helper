@@ -15,6 +15,10 @@
 Запуск без интерфейса: прогоняет вопросы через настоящее ядро, снимает след
 (поисковый запрос, найденные куски и их баллы) и оценивает результат.
 
+Судья видит весь путь ответа сразу: вопрос, поисковый запрос, найденные куски и сам
+ответ. Поэтому он ставит не только балл, но и говорит, что чинить: поиск, подсказку
+модели, правила выбора режима или саму базу знаний.
+
     python eval/evaluate.py                  # все пары из cases/
     python eval/evaluate.py --repeat 3       # три прогона, видно разброс
     python eval/evaluate.py --only 16,17     # только выбранные
@@ -89,18 +93,35 @@ SCORE_ANCHORS = """\
   1.0       идеальный ответ: всё существенное из эталона плюс то, чего в нём не хватает
 """
 
-JUDGE_ANSWER_PROMPT = """Ты оцениваешь ответ ИИ-консультанта по энергетическим продуктам.
-У тебя есть вопрос клиента, эталонный ответ организаторов и ответ проверяемой системы.
+JUDGE_PROMPT = """Ты оцениваешь ответ ИИ-консультанта по энергетическим продуктам и разбираешь,
+где именно ответ чинить.
+
+У тебя весь путь ответа: вопрос клиента, поисковый запрос, куски базы знаний,
+которые система нашла, и сам ответ.
 
 {anchors}
 
+Как оценивать:
 Сравнивай смысл, а не формулировки. Эталон — один из вариантов хорошего ответа,
 а не единственно верный: если система ответила иначе, но точнее и полнее — это выше 0.5.
-Проверь по пунктам, что система не выдумала фактов, которых нет в эталоне и которых
-не может быть в базе знаний (цены, сроки, названия оборудования).
+Проверь, не выдуманы ли факты: числа, сроки, названия оборудования.
+
+Как определить, что чинить. Выбери одно:
+  поиск  — в найденных кусках нет нужных сведений, поэтому ответ неполон;
+  ответ  — нужные сведения в кусках есть, но модель их не использовала;
+  режим  — выбран неподходящий режим: задан уточняющий вопрос вместо ответа, или
+           наоборот, или зря предложен специалист;
+  данные — нужного факта нет в базе знаний вообще, эталон его упоминает;
+  нет    — ответ в порядке.
 
 Вопрос клиента:
 {question}
+
+Поисковый запрос, с которым система искала:
+{query}
+
+Найденные куски базы знаний:
+{chunks}
 
 Эталонный ответ:
 {reference}
@@ -109,24 +130,23 @@ JUDGE_ANSWER_PROMPT = """Ты оцениваешь ответ ИИ-консул�
 {candidate}
 
 Верни строго JSON без пояснений вокруг:
-{{"score": 0.0, "verdict": "хуже|на уровне|лучше", "why": "одно предложение",
-  "missing": ["чего не хватает из эталона"], "extra": ["что система добавила полезного"],
-  "errors": ["выдуманные или неверные утверждения"]}}"""
+{{"score": 0.0,
+  "verdict": "хуже|на уровне|лучше",
+  "why": "одно предложение",
+  "missing": ["чего не хватает из эталона"],
+  "extra": ["что система добавила полезного"],
+  "errors": ["выдуманные или неверные утверждения"],
+  "relevant_chunks": [номера кусков, где есть нужное для ответа],
+  "blame": "поиск|ответ|режим|данные|нет",
+  "fix": ["что конкретно поменять, по одной фразе на пункт"]}}"""
 
-JUDGE_CHUNK_PROMPT = """Ты оцениваешь, попал ли в результаты поиска нужный материал.
-
-Вопрос клиента:
-{question}
-
-Эталонный ответ, которым проверяют качество:
-{reference}
-
-Кусок базы знаний номер {number}:
-{text}
-
-Содержит ли этот кусок сведения, нужные для ответа на вопрос?
-Отвечай строго JSON без пояснений вокруг:
-{{"relevant": true, "why": "одно предложение"}}"""
+BLAME_LABEL = {
+    "поиск": "Поиск",
+    "ответ": "Модель",
+    "режим": "Режим ответа",
+    "данные": "База знаний",
+    "нет": "В порядке",
+}
 
 
 # ---------------------------------------------------------------- данные
@@ -236,44 +256,59 @@ class Judge:
         self.completion_tokens += int(usage.get("completion", 0) or 0)
         return _extract_json(text)
 
-    def score_answer(self, question: str, reference: str, candidate: str) -> dict:
-        verdict = self._ask(JUDGE_ANSWER_PROMPT.format(
+    def score(self, question: str, reference: str, candidate: str,
+              query: str, chunks: list[dict]) -> dict:
+        """Один разбор: балл, объяснение, что чинить и какие куски пригодились."""
+        verdict = self._ask(JUDGE_PROMPT.format(
             anchors=SCORE_ANCHORS,
-            question=question, reference=reference, candidate=candidate,
+            question=question,
+            query=query or "(запрос не сохранён)",
+            chunks=_format_chunks(chunks),
+            reference=reference or "(эталона нет)",
+            candidate=candidate,
         ))
         try:
             score = float(verdict.get("score"))
         except (TypeError, ValueError):
             return {"score": None, "judged": False}
-        score = max(0.0, min(1.0, score))
+
+        blame = str(verdict.get("blame") or "").strip().lower()
+        # Номера кусков приходят как числа или как строки, приводим к числам.
+        numbered = []
+        for value in verdict.get("relevant_chunks") or []:
+            try:
+                numbered.append(int(value))
+            except (TypeError, ValueError):
+                continue
+
         return {
-            "score": score,
+            "score": max(0.0, min(1.0, score)),
             "judged": True,
             "verdict": str(verdict.get("verdict") or ""),
             "why": str(verdict.get("why") or ""),
             "missing": [str(x) for x in (verdict.get("missing") or [])],
             "extra": [str(x) for x in (verdict.get("extra") or [])],
             "errors": [str(x) for x in (verdict.get("errors") or [])],
+            "blame": blame if blame in BLAME_LABEL else "нет",
+            "fix": [str(x) for x in (verdict.get("fix") or []) if str(x).strip()],
+            "relevant_chunks": numbered,
         }
 
-    def mark_chunks(self, question: str, reference: str, sources: list[dict]) -> list[dict]:
-        """Отмечает каждый найденный кусок: нужен он для ответа или нет."""
-        marked = []
-        for index, source in enumerate(sources, start=1):
-            text = (source.get("text") or "").strip()
-            if not text:
-                marked.append({**source, "relevant": None})
-                continue
-            verdict = self._ask(JUDGE_CHUNK_PROMPT.format(
-                question=question, reference=reference, number=index, text=text[:2500],
-            ))
-            value = verdict.get("relevant")
-            marked.append({
-                **source,
-                "relevant": bool(value) if isinstance(value, bool) else None,
-                "relevant_why": str(verdict.get("why") or ""),
-            })
-        return marked
+
+def _format_chunks(sources: list[dict]) -> str:
+    """Куски в том виде, в каком их видит судья: номер, откуда, текст."""
+    if not sources:
+        return "(ничего не найдено)"
+    blocks = []
+    for index, source in enumerate(sources, start=1):
+        text = " ".join((source.get("text") or "").split())
+        used = " — вошёл в ответ" if source.get("used") else ""
+        blocks.append(
+            f"[{index}] {text[:1200]}\n"
+            f"    источник: {source.get('path') or source.get('doc')}"
+            f" ({source.get('doc')}, строки {source.get('lines')}){used}"
+        )
+    return "\n\n".join(blocks)
 
 
 # ---------------------------------------------------------------- прогон
@@ -336,13 +371,22 @@ def run_once(engine, questions: list[tuple[str, str]]) -> dict[str, dict]:
     return results
 
 
-def retrieval_metrics(sources: list[dict]) -> dict:
-    """Точность поиска: сколько нужного попало и на каком месте первый нужный."""
-    marked = [s.get("relevant") for s in sources]
-    if not any(isinstance(v, bool) for v in marked):
+def retrieval_metrics(record: dict) -> dict:
+    """Точность поиска: сколько найденных кусков пригодились и на каком месте первый.
+
+    Нужность определяет судья: он отмечает номера кусков, где есть сведения для
+    ответа. Если оценок нет — метрика пустая, а не нулевая: пустое честнее.
+    """
+    sources = record.get("sources") or []
+    verdict = record.get("judge") or {}
+    numbered = verdict.get("relevant_chunks")
+    if numbered is None:
         return {}
-    flags = [v is True for v in marked]
-    first = next((i + 1 for i, ok in enumerate(flags) if ok), None)
+
+    flags = [(index + 1) in set(numbered) for index in range(len(sources))]
+    if not sources:
+        return {}
+    first = next((index + 1 for index, ok in enumerate(flags) if ok), None)
     return {
         "chunks": len(flags),
         "relevant": sum(flags),
@@ -408,6 +452,9 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
             "missing": attempts[0].get("judge", {}).get("missing", []),
             "extra": attempts[0].get("judge", {}).get("extra", []),
             "errors": attempts[0].get("judge", {}).get("errors", []),
+            "blame": attempts[0].get("judge", {}).get("blame", ""),
+            "fix": attempts[0].get("judge", {}).get("fix", []),
+            "relevant_chunks": attempts[0].get("judge", {}).get("relevant_chunks", []),
             "sources": attempts[0].get("sources", []),
             "retrieval": first.get("retrieval", {}),
         }
@@ -442,6 +489,8 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         "retrieval_first_hit_avg": round(statistics.mean(firsts), 2) if firsts else None,
         "multi_turn": sum(1 for i in items if i["multi_turn"]),
         "errors": sum(1 for i in items if i.get("error")),
+        "blame": _blame_counts(items),
+        "fixes": _collect_fixes(items),
         "judge_calls": judge.calls,
         "judge_tokens": {
             "prompt": judge.prompt_tokens,
@@ -449,6 +498,42 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         },
     }
     return {"meta": meta, "summary": summary, "items": items}
+
+
+def _blame_counts(items: list[dict]) -> dict[str, int]:
+    """Сколько раз судья назвал виновником каждый слой."""
+    counts: dict[str, int] = {}
+    for item in items:
+        blame = (item.get("blame") or "").strip()
+        if blame:
+            counts[blame] = counts.get(blame, 0) + 1
+    return counts
+
+
+def _collect_fixes(items: list[dict]) -> list[dict]:
+    """Собирает советы судьи и склеивает одинаковые по смыслу.
+
+    Группировка нужна, чтобы десяток похожих советов не занимал весь отчёт:
+    «добавить про идентификаторы» и «добавить про идентификаторы каналов учёта»
+    должны стать одной строкой с пометкой, сколько вопросов она закрывает.
+    """
+    groups: dict[str, dict] = {}
+    for item in items:
+        for advice in item.get("fix") or []:
+            words = [w for w in re.findall(r"[\w\-]+", advice.lower()) if len(w) > 3]
+            key = " ".join(sorted(words[:6])) or advice.lower()[:60]
+            entry = groups.setdefault(key, {
+                "text": advice,
+                "count": 0,
+                "ids": [],
+                "blame": item.get("blame") or "",
+            })
+            entry["count"] += 1
+            entry["ids"].append(item["id"])
+            # Из двух похожих формулировок оставляем более длинную: она конкретнее.
+            if len(advice) > len(entry["text"]):
+                entry["text"] = advice
+    return sorted(groups.values(), key=lambda x: (-x["count"], x["blame"]))
 
 
 def write_markdown(report: dict, path: Path) -> None:
@@ -489,10 +574,42 @@ def write_markdown(report: dict, path: Path) -> None:
     add("поиск нашёл нужное, но модель им не воспользовалась. Это разные поломки.")
     add("")
 
+    blame = summary.get("blame") or {}
+    if blame:
+        add("## Где чинить")
+        add("")
+        add("Судья по каждой паре назвал слой, из-за которого ответ недотянул:")
+        add("")
+        add("| Слой | Вопросов | Что это значит |")
+        add("|---|---|---|")
+        meaning = {
+            "поиск": "в кусках не было нужного — править поиск",
+            "ответ": "нужное нашлось, но не попало в ответ — править подсказку модели",
+            "режим": "выбран не тот режим ответа — править правила выбора",
+            "данные": "нужного факта нет в базе знаний",
+            "нет": "ответ в порядке",
+        }
+        for name, count in sorted(blame.items(), key=lambda kv: -kv[1]):
+            add(f"| {BLAME_LABEL.get(name, name)} | {count} | {meaning.get(name, '')} |")
+        add("")
+
+    fixes = summary.get("fixes") or []
+    if fixes:
+        add("## Что предлагает судья")
+        add("")
+        add("Советы собраны по всем вопросам. В скобках — какие пары закроет правка.")
+        add("")
+        for entry in fixes:
+            ids = ", ".join(entry["ids"][:8])
+            more = "" if len(entry["ids"]) <= 8 else " и другие"
+            add(f"- **{BLAME_LABEL.get(entry['blame'], 'Разное')}:** {entry['text']} "
+                f"({ids}{more})")
+        add("")
+
     add("## По вопросам")
     add("")
-    add("| Вопрос | Балл | Режим | Нужных кусков | Первый нужный | Время |")
-    add("|---|---|---|---|---|---|")
+    add("| Вопрос | Балл | Режим | Нужных кусков | Первый нужный | Чинить | Время |")
+    add("|---|---|---|---|---|---|---|")
     for item in items:
         retrieval = item["retrieval"] or {}
         mark = "да" if item["multi_turn"] else ""
@@ -502,6 +619,7 @@ def write_markdown(report: dict, path: Path) -> None:
         share = f"{precision}/{total}" if total else "—"
         add(f"| {number} | {_fmt(item['score'])} | {item['mode'] or '—'} | "
             f"{share} | {_fmt(retrieval.get('first_hit'))} | "
+            f"{BLAME_LABEL.get(item.get('blame'), '—') if item.get('blame') else '—'} | "
             f"{_fmt((item['elapsed_ms'] or 0) / 1000, 1)} с |")
     add("")
     add("Значком `*` отмечены вопросы с контекстом диалога.")
@@ -519,6 +637,10 @@ def write_markdown(report: dict, path: Path) -> None:
                 add(f"Не хватило: {', '.join(item['missing'])}")
             if item["errors"]:
                 add(f"Ошибки: {', '.join(item['errors'])}")
+            if item.get("blame"):
+                add(f"Чинить: {BLAME_LABEL.get(item['blame'], item['blame'])}")
+            for advice in item.get("fix") or []:
+                add(f"- {advice}")
             retrieval = item["retrieval"] or {}
             if retrieval:
                 add(f"Поиск: нужных кусков {retrieval.get('relevant')} из {retrieval.get('chunks')}, "
@@ -552,11 +674,20 @@ def write_markdown(report: dict, path: Path) -> None:
         if item["why"]:
             add(f"**Оценка:** {item['why']}")
             add("")
+        if item.get("blame"):
+            add(f"**Чинить:** {BLAME_LABEL.get(item['blame'], item['blame'])}")
+            add("")
+        if item.get("fix"):
+            add("**Советы:**")
+            add("")
+            for advice in item["fix"]:
+                add(f"- {advice}")
+            add("")
         if item["sources"]:
             add("**Найденные куски:**")
             add("")
             for rank, source in enumerate(item["sources"], start=1):
-                flag = {True: "+", False: "−", None: "?"}[source.get("relevant")]
+                flag = "+" if rank in set(item.get("relevant_chunks") or []) else "−"
                 used = " использован" if source.get("used") else ""
                 add(f"{rank}. [{flag}] {_fmt(source.get('score'), 3)} · "
                     f"{source.get('path') or source.get('doc')}"
@@ -594,8 +725,10 @@ def main() -> int:
     parser.add_argument("--repeat", type=int, default=1, help="сколько прогонов на вопрос")
     parser.add_argument("--limit", type=int, default=0, help="взять первые N вопросов")
     parser.add_argument("--only", default="", help="id через запятую")
-    parser.add_argument("--no-judge", action="store_true", help="без оценок, только след")
-    parser.add_argument("--no-chunks", action="store_true", help="не оценивать куски поиска")
+    parser.add_argument("--no-judge", action="store_true",
+                        help="без оценок, только след поиска")
+    parser.add_argument("--no-chunks", action="store_true",
+                        help="не показывать судье куски: дешевле, но без разбора поиска")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -643,23 +776,24 @@ def main() -> int:
         log.info("Прогон %d из %d", attempt, args.repeat)
         runs.append(run_once(engine, questions))
 
-    log.info("Оценка ответов…")
-    for index, run in enumerate(runs):
-        for qid, record in run.items():
-            reference = references.get(qid, "")
-            if not args.no_judge and record.get("answer"):
-                record["judge"] = judge.score_answer(
-                    record["question"], reference, record["answer"],
+    # Один запрос к судье на пару: он видит вопрос, запрос, куски и ответ сразу.
+    # Так он может сказать, что именно чинить, а не только поставить балл.
+    if not args.no_judge:
+        log.info("Оценка ответов…")
+        for index, run in enumerate(runs):
+            for qid, record in run.items():
+                if not record.get("answer"):
+                    continue
+                record["judge"] = judge.score(
+                    record["question"], references.get(qid, ""), record["answer"],
+                    record.get("q_ctx") or record.get("q_last") or "",
+                    [] if args.no_chunks else (record.get("sources") or []),
                 )
-            if judge.ready and not args.no_chunks and record.get("sources"):
-                record["sources"] = judge.mark_chunks(
-                    record["question"], reference, record["sources"],
-                )
-        log.info("Оценён прогон %d из %d", index + 1, len(runs))
+            log.info("Оценён прогон %d из %d", index + 1, len(runs))
 
     for run in runs:
         for record in run.values():
-            record["retrieval"] = retrieval_metrics(record.get("sources") or [])
+            record["retrieval"] = retrieval_metrics(record)
 
     meta = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
