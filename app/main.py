@@ -4,9 +4,11 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings, get_settings
@@ -99,6 +101,14 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     async def health(request: Request) -> dict[str, str]:
         rt: Runtime = request.app.state.rt
         return {"status": "ok", "engine": rt.engine_status}
+
+    # Интерфейс чата отдаёт тот же сервер: один адрес, без CORS и второй сборки.
+    # Монтируется последним, чтобы не перехватывать /api и /health.
+    ui_dir = Path(__file__).resolve().parent.parent / "web" / "static"
+    if ui_dir.is_dir():
+        app.mount("/", StaticFiles(directory=str(ui_dir), html=True), name="ui")
+    else:
+        log.warning("Интерфейс не найден: %s (страница чата будет недоступна)", ui_dir)
 
     return app
 

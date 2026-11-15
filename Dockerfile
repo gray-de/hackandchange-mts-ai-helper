@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY rag_core ./rag_core
+COPY web/static ./web/static
 COPY migrations ./migrations
 COPY alembic.ini .
 

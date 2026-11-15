@@ -1,0 +1,12 @@
+{
+  "name": "energybot-ui-tests",
+  "private": true,
+  "type": "module",
+  "description": "Проверка интерфейса чата на типовых сценариях",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.1"
+  }
+}
