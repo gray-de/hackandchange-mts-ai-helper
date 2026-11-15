@@ -167,7 +167,28 @@ MODE_MEANS = {
 # ---------------------------------------------------------------- данные
 
 # Файл пары: заголовок раздела и текст под ним до следующего заголовка.
-SECTION_RE = re.compile(r"^#\s*(вопрос|эталон|комментарий)\s*$", re.I | re.M)
+SECTION_RE = re.compile(
+    r"^#\s*(вопрос|эталон|комментарий|проверяет|ожидаемый режим)\s*$", re.I | re.M
+)
+
+# Блок — группа пар с общим ожидаемым поведением. Имя блока пишется в файле
+# строкой «# Проверяет», значение — одним из этих слов.
+BLOCKS = {
+    "ответ": "Ответ по делу: должны получить содержательный ответ",
+    "уточнение": "Уточнение: данных мало, нужно спросить, а не выдумывать",
+    "отказ": "Отказ: в базе нет ответа, честно сказать об этом",
+    "специалист": "Передача специалисту: вопрос не наш",
+    "заявка": "Заявка: предложить оставить контакт, не навязывая",
+}
+
+# Какой режим ядра соответствует ожиданию.
+EXPECTED_MODE = {
+    "ответ": "ANSWER",
+    "уточнение": "CLARIFY",
+    "отказ": "ABSTAIN",
+    "специалист": "HANDOFF",
+    "заявка": "ANSWER",
+}
 
 
 def parse_case(text: str) -> dict[str, str]:
@@ -197,11 +218,21 @@ def read_cases(directory: Path) -> list[dict[str, str]]:
         if not question:
             log.warning("Пропущен %s: нет строки «# Вопрос»", path.name)
             continue
+        block = parts.get("проверяет", "").strip().lower()
+        if block and block not in BLOCKS:
+            log.warning("%s: неизвестный блок «%s», будет «ответ»", path.name, block)
+            block = ""
+        expected = parts.get("ожидаемый режим", "").strip().upper()
+        if block and not expected:
+            expected = EXPECTED_MODE.get(block, "")
+
         cases.append({
             "id": path.stem,
             "question": question,
             "reference": parts.get("эталон", "").strip(),
             "note": parts.get("комментарий", "").strip(),
+            "block": block or "ответ",
+            "expected_mode": expected,
             "file": path.name,
         })
     return cases
@@ -547,6 +578,8 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
             "multi_turn": first.get("multi_turn", False),
             "reference": references.get(qid, ""),
             "note": (notes or {}).get(qid, ""),
+            "block": (notes or {}).get(f"{qid}:block", "ответ"),
+            "expected_mode": (notes or {}).get(f"{qid}:mode", ""),
             "answer": first.get("answer", ""),
             "mode": first.get("mode"),
             "products": first.get("products", []),
@@ -583,10 +616,17 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
 
     scores = [i["score"] for i in items if isinstance(i["score"], (int, float))]
     spreads = [i["score_spread"] for i in items if isinstance(i["score_spread"], (int, float))]
-    precisions = [i["retrieval"].get("precision") for i in items if i["retrieval"]]
-    mrrs = [i["retrieval"].get("mrr") for i in items if i["retrieval"]]
-    hits = [i["retrieval"].get("hit_rate") for i in items if i["retrieval"]]
-    firsts = [i["retrieval"].get("first_hit") for i in items if i["retrieval"]]
+
+    # В метриках бывают пустые значения: нужного куска не нашлось, судья не ответил.
+    # Считаем только числа, иначе среднее падает на None.
+    def numbers(key: str) -> list[float]:
+        values = [i["retrieval"].get(key) for i in items if i["retrieval"]]
+        return [v for v in values if isinstance(v, (int, float))]
+
+    precisions = numbers("precision")
+    mrrs = numbers("mrr")
+    hits = numbers("hit_rate")
+    firsts = numbers("first_hit")
 
     summary = {
         "questions": len(items),
@@ -611,6 +651,7 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         "multi_turn": sum(1 for i in items if i["multi_turn"]),
         "errors": sum(1 for i in items if i.get("error")),
         "checks": _checks_summary(items),
+        "blocks": _block_summary(items),
         "unscored": [i["id"] for i in items if i.get("score") is None],
         "judge_failed": judge.failed,
         "blame": _blame_counts(items),
@@ -626,6 +667,48 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
         },
     }
     return {"meta": meta, "summary": summary, "items": items}
+
+
+def _block_summary(items: list[dict]) -> list[dict]:
+    """Сводка по блокам: сколько пар, средний балл, совпал ли режим.
+
+    Блок нужен, чтобы править поведение, а не отдельные ответы. Если в блоке
+    «отказ» средний балл низкий — чинить надо правило отказа, а не поиск.
+    """
+    order = list(BLOCKS)
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        groups.setdefault(item.get("block") or "ответ", []).append(item)
+
+    rows = []
+    for name in order + [k for k in groups if k not in order]:
+        group = groups.get(name)
+        if not group:
+            continue
+        scores = [i["score"] for i in group if isinstance(i.get("score"), (int, float))]
+        mode_total = mode_ok = 0
+        wrong = []
+        for item in group:
+            expected = item.get("expected_mode")
+            if not expected:
+                continue
+            mode_total += 1
+            if item.get("mode") == expected:
+                mode_ok += 1
+            else:
+                wrong.append(f"{item['id']} ({item.get('mode') or '—'})")
+        rows.append({
+            "block": name,
+            "title": BLOCKS.get(name, name),
+            "count": len(group),
+            "mean_score": round(statistics.mean(scores), 3) if scores else None,
+            "mode_total": mode_total,
+            "mode_ok": mode_ok,
+            "mode_rate": round(mode_ok / mode_total, 3) if mode_total else None,
+            "wrong_modes": wrong,
+            "ids": [i["id"] for i in group],
+        })
+    return rows
 
 
 def _verify_blame(item: dict) -> str:
@@ -731,6 +814,32 @@ def write_markdown(report: dict, path: Path) -> None:
         add(f"Из них с контекстом диалога: {summary['multi_turn']}.")
     add("")
 
+    block_rows = summary.get("blocks") or []
+    if block_rows:
+        add("## По блокам поведения")
+        add("")
+        add("Каждый блок проверяет своё поведение бота. Смотрите на свой блок,")
+        add("если правите конкретную реакцию.")
+        add("")
+        add("| Блок | Что проверяет | Вопросов | Балл | Режим совпал |")
+        add("|---|---|---|---|---|")
+        for row in block_rows:
+            mode = "—"
+            if row["mode_total"]:
+                mode = f"{row['mode_ok']}/{row['mode_total']}"
+            add(f"| {row['block']} | {row['title']} | {row['count']} | "
+                f"{_fmt(row['mean_score'])} | {mode} |")
+        add("")
+
+        wrong = [(row, row["wrong_modes"]) for row in block_rows if row["wrong_modes"]]
+        if wrong:
+            add("**Где режим не совпал с ожиданием** — бот повёл себя не так, как")
+            add("задумано для блока. В скобках — что он выбрал вместо ожидаемого:")
+            add("")
+            for row, ids in wrong:
+                add(f"- **{row['block']}**: {', '.join(ids)}")
+            add("")
+
     add("## Итог")
     add("")
     add("| Показатель | Значение | Что значит |")
@@ -828,7 +937,7 @@ def write_markdown(report: dict, path: Path) -> None:
 
     add("## По вопросам")
     add("")
-    add("| Вопрос | Балл | Режим | Слов | Нужных кусков | Первый нужный | Чинить | Время |")
+    add("| Вопрос | Блок | Балл | Режим | Слов | Нужных кусков | Чинить | Время |")
     add("|---|---|---|---|---|---|---|---|")
     for item in items:
         retrieval = item["retrieval"] or {}
@@ -840,8 +949,12 @@ def write_markdown(report: dict, path: Path) -> None:
         share = f"{precision}/{total}" if total else "—"
         words = check.get("words")
         words_cell = f"{words}!" if check.get("over_limit") else _fmt(words)
-        add(f"| {number} | {_fmt(item['score'])} | {item['mode'] or '—'} | "
-            f"{words_cell} | {share} | {_fmt(retrieval.get('first_hit'))} | "
+        expected = item.get("expected_mode") or ""
+        mode_cell = item["mode"] or "—"
+        if expected and item["mode"] != expected:
+            mode_cell = f"{mode_cell} (ждали {expected})"
+        add(f"| {number} | {item.get('block') or '—'} | {_fmt(item['score'])} | "
+            f"{mode_cell} | {words_cell} | {share} | "
             f"{BLAME_LABEL.get(item.get('blame'), '—') if item.get('blame') else '—'} | "
             f"{_fmt((item['elapsed_ms'] or 0) / 1000, 1)} с |")
     add("")
@@ -937,6 +1050,115 @@ def _ids_or_none(ids) -> str:
     return ", ".join(str(x) for x in ids)
 
 
+HISTORY_PATH = HERE / "history.jsonl"
+
+
+def _history_row(report: dict) -> dict:
+    """Одна строка истории: короткая сводка прогона без разбора по вопросам."""
+    summary = report["summary"]
+    meta = report["meta"]
+    return {
+        "when": meta.get("created_at"),
+        "mean_score": summary.get("mean_score"),
+        "retrieval_precision": summary.get("retrieval_precision"),
+        "retrieval_mrr": summary.get("retrieval_mrr"),
+        "questions": summary.get("questions"),
+        "repeat": summary.get("runs"),
+        "judge_model": meta.get("judge_model"),
+        "llm_model": meta.get("llm_model"),
+        "elapsed_s": meta.get("elapsed_total_s"),
+        "blocks": {
+            row["block"]: row["mean_score"] for row in (summary.get("blocks") or [])
+        },
+        "over_limit": (summary.get("checks") or {}).get("over_limit") or [],
+        "unscored": summary.get("unscored") or [],
+    }
+
+
+def append_history(report: dict, path: Path = HISTORY_PATH) -> None:
+    """Дописывает строку в историю прогонов. История — построчный JSON."""
+    row = _history_row(report)
+    with io.open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_history(path: Path = HISTORY_PATH) -> list[dict]:
+    if not path.is_file():
+        return []
+    rows = []
+    for line in io.open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def write_history_report(rows: list[dict], history_path: Path = HISTORY_PATH) -> None:
+    """Таблица сравнения прогонов рядом с историей: history.md.
+
+    Пишется отдельным файлом, а не поверх history.jsonl: иначе таблица
+    затирала бы сами данные, из которых строится.
+    """
+    path = history_path.with_suffix(".md")
+    lines: list[str] = []
+    add = lines.append
+    add("# История прогонов")
+    add("")
+    if not rows:
+        add("Пока пусто: сделайте прогон, и здесь появится первая строка.")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+
+    add(f"Всего прогонов: {len(rows)}. Новые внизу.")
+    add("")
+
+    first, last = rows[0], rows[-1]
+    add("## Что изменилось за всё время")
+    add("")
+    add("| Показатель | Первый | Последний | Разница |")
+    add("|---|---|---|---|")
+    for key, title, digits in (
+        ("mean_score", "Средний балл", 2),
+        ("retrieval_precision", "Доля нужных кусков", 2),
+        ("retrieval_mrr", "MRR поиска", 3),
+    ):
+        before, after = first.get(key), last.get(key)
+        delta = ""
+        if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+            diff = after - before
+            delta = f"{diff:+.{digits}f}"
+        add(f"| {title} | {_fmt(before, digits)} | {_fmt(after, digits)} | {delta or '—'} |")
+    add("")
+
+    add("## Все прогоны")
+    add("")
+    add("| Когда | Вопросов | Балл | Поиск | MRR | Время |")
+    add("|---|---|---|---|---|---|")
+    for row in rows:
+        add(f"| {row.get('when') or '—'} | {row.get('questions') or '—'} | "
+            f"{_fmt(row.get('mean_score'))} | {_fmt(row.get('retrieval_precision'))} | "
+            f"{_fmt(row.get('retrieval_mrr'), 3)} | "
+            f"{_fmt(row.get('elapsed_s'), 0)} с |")
+    add("")
+
+    blocks = sorted({name for row in rows for name in (row.get("blocks") or {})})
+    if blocks:
+        add("## Баллы по блокам")
+        add("")
+        add("| Блок | " + " | ".join(r.get("when", "")[5:16] for r in rows) + " |")
+        add("|---" * (len(rows) + 1) + "|")
+        for name in blocks:
+            cells = [_fmt((row.get("blocks") or {}).get(name)) for row in rows]
+            add(f"| {name} | " + " | ".join(cells) + " |")
+        add("")
+
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def write_answers_csv(items: list[dict], path: Path) -> None:
     with io.open(path, "w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, quoting=csv.QUOTE_ALL, lineterminator="\n")
@@ -962,12 +1184,28 @@ def main() -> int:
                         help="без оценок, только след поиска")
     parser.add_argument("--no-chunks", action="store_true",
                         help="не показывать судье куски: дешевле, но без разбора поиска")
+    parser.add_argument("--no-history", action="store_true",
+                        help="не дописывать прогон в историю")
+    parser.add_argument("--history", action="store_true",
+                        help="показать историю прогонов и выйти")
     args = parser.parse_args()
 
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+
+    # Показать историю и выйти: ни движок, ни ключи для этого не нужны.
+    if args.history:
+        rows = read_history()
+        write_history_report(rows, HISTORY_PATH)
+        print(f"Прогонов в истории: {len(rows)}")
+        print(f"Таблица: {HISTORY_PATH.with_suffix('.md')}")
+        for row in rows[-10:]:
+            print(f"  {row.get('when')}  балл {_fmt(row.get('mean_score'))}  "
+                  f"поиск {_fmt(row.get('retrieval_precision'))}  "
+                  f"вопросов {row.get('questions')}")
+        return 0
 
     cases = read_cases(args.cases)
     if args.only:
@@ -982,9 +1220,19 @@ def main() -> int:
     questions = [(c["id"], c["question"]) for c in cases]
     references = {c["id"]: c["reference"] for c in cases}
     notes = {c["id"]: c["note"] for c in cases if c["note"]}
+    # Блок и ожидаемый режим кладём рядом с заметкой: так их видит сборка отчёта.
+    for case in cases:
+        notes[f"{case['id']}:block"] = case["block"]
+        if case["expected_mode"]:
+            notes[f"{case['id']}:mode"] = case["expected_mode"]
+
+    blocks = {}
+    for case in cases:
+        blocks[case["block"]] = blocks.get(case["block"], 0) + 1
     log.info("Вопросов: %d, прогонов: %d, с эталоном: %d",
              len(cases), args.repeat,
              sum(1 for c in cases if c["reference"]))
+    log.info("Блоки: %s", ", ".join(f"{k} — {v}" for k, v in blocks.items()))
 
     if not args.kb.is_file():
         log.error("Не найдена база знаний: %s", args.kb)
@@ -1047,7 +1295,9 @@ def main() -> int:
         "case_files": [c["file"] for c in cases],
         "repeat": args.repeat,
         "judge_model": JUDGE_MODEL if judge.ready else None,
+        "llm_model": cfg.llm_model,
         "kb": str(args.kb.name),
+        "elapsed_total_s": round(time.perf_counter() - started_all, 1),
     }
     totals = [r.get("elapsed_ms", 0) for r in runs[0].values()]
     meta["elapsed_avg_s"] = round(statistics.mean(totals) / 1000, 1) if totals else None
@@ -1060,6 +1310,12 @@ def main() -> int:
     )
     write_markdown(report, args.out / "report.md")
     write_answers_csv(report["items"], args.out / "answers.csv")
+
+    # История: строка за прогон и общая таблица сравнения рядом с ней.
+    if not args.no_history:
+        append_history(report)
+        write_history_report(read_history(), HISTORY_PATH)
+        log.info("История: %d прогонов в %s", len(read_history()), HISTORY_PATH.name)
 
     summary = report["summary"]
     log.info("Готово: средний балл %s, поиск %s, отчёт в %s",
