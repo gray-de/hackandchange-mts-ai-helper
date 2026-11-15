@@ -33,6 +33,7 @@ class Source:
     line_end: int
     score: float | None
     used: bool
+    text: str = ""     # сам фрагмент: в отладке видно, что именно нашлось
 
 
 @dataclass
@@ -81,8 +82,14 @@ class Engine:
         if not last.strip():
             return self._reply(guard.FALLBACK_TEXT, "ABSTAIN", [], [], timings, {}, history, debug, {})
 
-        q_ctx = dialog.ctx_query(history) if self.cfg.use_ctx_query else last
-        q_ctx = q_ctx or last
+        # Q_ctx собирается из реплик клиента и последнего вопроса ассистента.
+        # Части нужны отладке, чтобы было видно, из чего запрос сложился.
+        if self.cfg.use_ctx_query:
+            q_user, q_ask = dialog.ctx_parts(history)
+            q_ctx = dialog.ctx_query(history) or last
+        else:
+            q_user, q_ask = last, ""
+            q_ctx = last
 
         t0 = time.perf_counter()
         found = retrieve(self.index, self.llm, self.cfg, last, q_ctx)
@@ -137,13 +144,15 @@ class Engine:
         sources = [
             Source(
                 chunk_id=c.id, doc=c.doc, path=c.path, line_start=c.line_start,
-                line_end=c.line_end, score=score, used=c.id in used_ids,
+                line_end=c.line_end, score=score, used=c.id in used_ids, text=c.text,
             )
             for c, (_, score) in zip(fragments, found.ranked)
         ]
         debug_info = {
             "q_last": last,
             "q_ctx": q_ctx,
+            "q_user": q_user,
+            "q_ask": q_ask,
             "reason": decision.reason,
             "missing_slots": decision.missing_slots,
             "guard": flags,

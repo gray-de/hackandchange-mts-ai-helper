@@ -570,6 +570,35 @@ button, textarea, input { font: inherit; color: inherit; }
 .src-file { color: var(--ink-faint); font-family: var(--mono); font-size: 11px; }
 .src-score { float: right; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
 
+/* Сам фрагмент под заголовком документа */
+.src-text {
+  margin-top: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.src-full { margin-top: 4px; }
+.src-full summary {
+  cursor: pointer;
+  color: var(--mts-red-dark);
+  font-size: 11.5px;
+}
+
+.src-chunk {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  background: var(--tint-grey);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+}
+
 .chip-row { display: flex; gap: 6px; flex-wrap: wrap; }
 
 .chip {
@@ -592,6 +621,27 @@ pre.q {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--ink-soft);
+}
+
+/* Подпись над блоком запроса: где вопрос человека, где служебный запрос */
+.q-label {
+  margin: 12px 0 5px;
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
+.q-label:first-child { margin-top: 0; }
+
+/* Запрос по частям: реплики человека и вопрос консультанта */
+.q-part { padding-left: 10px; border-left: 2px solid var(--line); }
+.q-part + .q-part { margin-top: 8px; }
+
+.q-part-label {
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
 }
 
 /* ---------- Список диалогов ---------- */

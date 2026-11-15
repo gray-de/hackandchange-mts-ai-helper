@@ -395,6 +395,131 @@ const scenarios = [
   },
 
   {
+    name: 'В отладке подписаны вопрос человека и запрос для поиска',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      // Сервер присылает два разных текста: что написал человек и с чем система
+      // пошла в базу знаний. Без подписей это два одинаковых серых блока.
+      fakeReplies(w, [{
+        text: 'Счётчики проверяются по профилю нагрузки.',
+        mode: 'ANSWER',
+        debug: {
+          q_last: 'А если два счётчика?',
+          q_ctx: 'Выросли счета за свет\nА если два счётчика?\nУточню: какой у вас тариф?',
+        },
+      }]);
+      await ask(w, 'А если два счётчика?');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-label'), 'подписи запросов');
+
+      const labels = [...body.querySelectorAll('.q-label')]
+        .map((node) => node.textContent.trim());
+      check(labels.length === 2, `подписей ${labels.length}: ${JSON.stringify(labels)}`);
+      check(labels[0] === 'Ваш вопрос', `первая подпись: «${labels[0]}»`);
+      check(labels[1] === 'Запрос для поиска', `вторая подпись: «${labels[1]}»`);
+    },
+  },
+
+  {
+    name: 'Одинаковый запрос не дублируется',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-label'), 'подпись запроса');
+
+      const labels = [...body.querySelectorAll('.q-label')]
+        .map((node) => node.textContent.trim());
+      check(labels.length === 1, `подписей ${labels.length}: ${JSON.stringify(labels)}`);
+      check(
+        labels[0] === 'Ваш вопрос — он же запрос для поиска',
+        `подпись: «${labels[0]}»`,
+      );
+      const blocks = body.querySelectorAll('pre.q');
+      check(blocks.length === 1, `блоков с текстом ${blocks.length}, текст задвоился`);
+    },
+  },
+
+  {
+    name: 'Запрос для поиска разложен на реплики и вопрос консультанта',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Выросли счета за свет');
+
+      // Сервер присылает запрос по частям: из чего он склеен, видно сразу.
+      fakeReplies(w, [{
+        text: 'Счётчики проверяются по профилю нагрузки.',
+        mode: 'ANSWER',
+        debug: {
+          q_last: 'А если два счётчика?',
+          q_ctx: 'Выросли счета за свет\nА если два счётчика?\nПодскажите, какой у вас тариф?',
+          q_user: 'Выросли счета за свет\nА если два счётчика?',
+          q_ask: 'Подскажите, какой у вас тариф?',
+        },
+      }]);
+      await ask(w, 'А если два счётчика?');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.q-part'), 'части запроса');
+
+      const roles = [...body.querySelectorAll('.q-part-label')]
+        .map((node) => node.textContent.trim());
+      check(roles.length === 2, `частей ${roles.length}: ${JSON.stringify(roles)}`);
+      check(roles[0] === 'Ваши реплики', `первая часть: «${roles[0]}»`);
+      check(roles[1] === 'Вопрос консультанта', `вторая часть: «${roles[1]}»`);
+
+      const parts = [...body.querySelectorAll('.q-part')].map((node) => node.textContent);
+      check(parts[0].includes('Выросли счета за свет'), 'в репликах нет первой фразы');
+      check(parts[1].includes('какой у вас тариф'), 'в вопросе консультанта нет текста');
+    },
+  },
+
+  {
+    name: 'У документа видно фрагмент, из которого взят ответ',
+    async run(base) {
+      const w = await openReadyPage(base);
+      await ask(w, 'Сколько стоит солнечная станция');
+
+      w.document.querySelector('#btn-debug').dispatchEvent(
+        new w.MouseEvent('click', { bubbles: true }),
+      );
+
+      const body = w.document.querySelector('#debug-body');
+      await waitFor(() => body.querySelector('.src-text'), 'текст фрагмента');
+
+      const excerpts = [...body.querySelectorAll('.src-text')];
+      check(excerpts.length > 0, 'ни у одного документа нет фрагмента');
+      check(
+        excerpts[0].textContent.trim().length > 20,
+        'фрагмент подозрительно короткий',
+      );
+
+      const full = body.querySelector('.src-full pre');
+      check(full, 'длинный фрагмент нечем раскрыть');
+      check(
+        full.textContent.length > excerpts[0].textContent.length,
+        'в раскрытом виде тот же обрезанный текст',
+      );
+    },
+  },
+
+  {
     name: 'Ошибка сервера читается по-человечески',
     async run(base) {
       const w = await openReadyPage(base);

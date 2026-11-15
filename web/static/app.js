@@ -567,13 +567,22 @@
       add(section('Не хватает данных', chips(debug.missing_slots)));
     }
 
-    // Запросы
+    // Запросы: что спросил человек и с чем система пошла в базу знаний.
+    // Подписи нужны, потому что это два разных текста, и без них непонятно, где чей.
     if (debug.q_last || debug.q_ctx) {
+      const same = !debug.q_ctx || debug.q_ctx === debug.q_last;
       const html = [];
-      if (debug.q_last) html.push(`<pre class="q">${escapeHtml(debug.q_last)}</pre>`);
-      if (debug.q_ctx && debug.q_ctx !== debug.q_last) {
-        html.push(`<pre class="q" style="margin-top:6px">${escapeHtml(debug.q_ctx)}</pre>`);
+      const label = (text) => `<div class="q-label">${escapeHtml(text)}</div>`;
+
+      if (debug.q_last) {
+        html.push(label(same ? 'Ваш вопрос — он же запрос для поиска' : 'Ваш вопрос'));
+        html.push(`<pre class="q">${escapeHtml(debug.q_last)}</pre>`);
       }
+      if (!same) {
+        html.push(label('Запрос для поиска'));
+        html.push(queryParts(debug));
+      }
+
       add(section('Запросы', html.join('')));
     }
 
@@ -586,6 +595,28 @@
     }
 
     els.debugBody.innerHTML = parts.join('');
+  }
+
+  /**
+   * Запрос для поиска по частям: видно, что он собран из реплик человека
+   * и последнего вопроса консультанта. Старые записи хранят только
+   * склеенный запрос — их показываем одним блоком.
+   */
+  function queryParts(debug) {
+    if (typeof debug.q_user !== 'string') {
+      return `<pre class="q">${escapeHtml(debug.q_ctx || '')}</pre>`;
+    }
+
+    const parts = [['Ваши реплики', debug.q_user]];
+    if (debug.q_ask) parts.push(['Вопрос консультанта', debug.q_ask]);
+
+    return parts
+      .filter(([, text]) => text && text.trim())
+      .map(([role, text]) => `<div class="q-part">
+        <div class="q-part-label">${escapeHtml(role)}</div>
+        <pre class="q">${escapeHtml(text)}</pre>
+      </div>`)
+      .join('');
   }
 
   function renderSource(item) {
@@ -604,10 +635,19 @@
       : '';
     const under = [file, lines].filter(Boolean).join(' · ');
 
+    // Сам фрагмент: по нему видно, за что документ получил свой балл.
+    const text = typeof item.text === 'string' ? item.text.trim() : '';
+    const limit = 220;
+    const short = text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text;
+    const rest = text.length > limit
+      ? `<details class="src-full"><summary>Показать целиком</summary><pre class="src-chunk">${escapeHtml(text)}</pre></details>`
+      : '';
+
     return `<li class="src" data-used="${used}">
       <span class="src-score">${score}</span>
       <div class="src-path">${escapeHtml(title || file || 'Без заголовка')}</div>
       ${title && under ? `<div class="src-file">${escapeHtml(under)}</div>` : ''}
+      ${short ? `<div class="src-text">${escapeHtml(short)}</div>${rest}` : ''}
     </li>`;
   }
 
