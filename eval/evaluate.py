@@ -1,9 +1,21 @@
 """Проверка качества ядра на наборе вопросов с эталонными ответами.
 
+Пары «вопрос — эталон» лежат отдельными файлами в eval/cases/, по одному на пару.
+Формат простой:
+
+    # Вопрос
+    Сколько стоит станция на 15 кВт?
+
+    # Эталон
+    Ориентир — от 900 тысяч рублей по данным базы.
+
+Строки, начинающиеся с решётки, — служебные заголовки. Всё остальное считается
+текстом. Появился новый вопрос — положите рядом 19.txt, он попадёт в прогон.
+
 Запуск без интерфейса: прогоняет вопросы через настоящее ядро, снимает след
 (поисковый запрос, найденные куски и их баллы) и оценивает результат.
 
-    python eval/evaluate.py                  # все вопросы демо-набора
+    python eval/evaluate.py                  # все пары из cases/
     python eval/evaluate.py --repeat 3       # три прогона, видно разброс
     python eval/evaluate.py --only 16,17     # только выбранные
     python eval/evaluate.py --no-judge       # без оценок, только след поиска
@@ -60,8 +72,7 @@ JUDGE_BASE_URL = os.environ.get("EVAL_LLM_BASE_URL", "")
 JUDGE_API_KEY = os.environ.get("EVAL_LLM_API_KEY", "")
 JUDGE_MODEL = os.environ.get("EVAL_LLM_MODEL", "")
 
-QUESTIONS_CSV = ROOT / "docs" / "demo_questions.csv"
-ANSWERS_CSV = ROOT / "docs" / "demo_output.csv"
+CASES_DIR = HERE / "cases"
 KB_ZIP = ROOT / "kb" / "knowledge-base.zip"
 OUT_DIR = HERE / "out"
 
@@ -120,27 +131,51 @@ JUDGE_CHUNK_PROMPT = """Ты оцениваешь, попал ли в резул
 
 # ---------------------------------------------------------------- данные
 
-def read_questions(path: Path) -> list[tuple[str, str]]:
-    rows: list[tuple[str, str]] = []
-    with io.open(path, encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            qid = (row.get("id") or "").strip()
-            if not qid:
-                continue
-            rows.append((qid, row.get("question") or ""))
-    return rows
+# Файл пары: заголовок раздела и текст под ним до следующего заголовка.
+SECTION_RE = re.compile(r"^#\s*(вопрос|эталон|комментарий)\s*$", re.I | re.M)
 
 
-def read_answers(path: Path) -> dict[str, str]:
-    answers: dict[str, str] = {}
-    if not path.is_file():
-        return answers
-    with io.open(path, encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            qid = (row.get("id") or "").strip()
-            if qid:
-                answers[qid] = row.get("answer") or ""
-    return answers
+def parse_case(text: str) -> dict[str, str]:
+    """Разбирает файл пары на части: вопрос, эталон, комментарий.
+
+    Заголовки «# Вопрос» и «# Эталон» регистр не различают. Пустые строки
+    сохраняются: в диалогах они разделяют реплики.
+    """
+    parts: dict[str, str] = {}
+    marks = list(SECTION_RE.finditer(text))
+    for index, match in enumerate(marks):
+        start = match.end()
+        end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
+        body = text[start:end].strip("\n")
+        parts[match.group(1).lower()] = body.strip()
+    return parts
+
+
+def read_cases(directory: Path) -> list[dict[str, str]]:
+    """Все пары из папки: id — имя файла без расширения."""
+    if not directory.is_dir():
+        return []
+    cases: list[dict[str, str]] = []
+    for path in sorted(directory.glob("*.txt"), key=_case_order):
+        parts = parse_case(path.read_text(encoding="utf-8-sig"))
+        question = parts.get("вопрос", "").strip()
+        if not question:
+            log.warning("Пропущен %s: нет строки «# Вопрос»", path.name)
+            continue
+        cases.append({
+            "id": path.stem,
+            "question": question,
+            "reference": parts.get("эталон", "").strip(),
+            "note": parts.get("комментарий", "").strip(),
+            "file": path.name,
+        })
+    return cases
+
+
+def _case_order(path: Path) -> tuple:
+    """Числовые имена идут по возрастанию, остальные — после них по алфавиту."""
+    stem = path.stem
+    return (0, int(stem), "") if stem.isdigit() else (1, 0, stem.lower())
 
 
 def has_dialog_markers(text: str) -> bool:
@@ -334,7 +369,8 @@ def _median(values: list[float]):
 
 
 def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
-                 references: dict[str, str], judge: Judge, meta: dict) -> dict:
+                 references: dict[str, str], judge: Judge, meta: dict,
+                 notes: dict[str, str] | None = None) -> dict:
     """Собирает сводку и разбор по вопросам из всех прогонов."""
     order = [qid for qid, _ in questions]
     items = []
@@ -350,6 +386,7 @@ def build_report(runs: list[dict[str, dict]], questions: list[tuple[str, str]],
             "question": first["question"],
             "multi_turn": first.get("multi_turn", False),
             "reference": references.get(qid, ""),
+            "note": (notes or {}).get(qid, ""),
             "answer": first.get("answer", ""),
             "mode": first.get("mode"),
             "products": first.get("products", []),
@@ -509,6 +546,9 @@ def write_markdown(report: dict, path: Path) -> None:
         add("")
         add(f"**Эталон:** {item['reference'] or '(нет)'}")
         add("")
+        if item.get("note"):
+            add(f"**Заметка к паре:** {item['note']}")
+            add("")
         if item["why"]:
             add(f"**Оценка:** {item['why']}")
             add("")
@@ -547,8 +587,8 @@ def write_answers_csv(items: list[dict], path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Проверка качества ядра на наборе вопросов")
-    parser.add_argument("--questions", type=Path, default=QUESTIONS_CSV)
-    parser.add_argument("--answers", type=Path, default=ANSWERS_CSV)
+    parser.add_argument("--cases", type=Path, default=CASES_DIR,
+                        help="папка с файлами пар «вопрос — эталон»")
     parser.add_argument("--kb", type=Path, default=KB_ZIP)
     parser.add_argument("--out", type=Path, default=OUT_DIR)
     parser.add_argument("--repeat", type=int, default=1, help="сколько прогонов на вопрос")
@@ -563,22 +603,22 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    if not args.questions.is_file():
-        log.error("Не найден файл вопросов: %s", args.questions)
-        return 2
-    questions = read_questions(args.questions)
+    cases = read_cases(args.cases)
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
-        questions = [q for q in questions if q[0] in wanted]
+        cases = [c for c in cases if c["id"] in wanted]
     if args.limit:
-        questions = questions[:args.limit]
-    if not questions:
-        log.error("Вопросов для проверки нет")
+        cases = cases[:args.limit]
+    if not cases:
+        log.error("В папке %s нет пар «вопрос — эталон»", args.cases)
         return 2
 
-    references = read_answers(args.answers)
-    log.info("Вопросов: %d, прогонов: %d, эталонов: %d",
-             len(questions), args.repeat, sum(1 for q, _ in questions if q in references))
+    questions = [(c["id"], c["question"]) for c in cases]
+    references = {c["id"]: c["reference"] for c in cases}
+    notes = {c["id"]: c["note"] for c in cases if c["note"]}
+    log.info("Вопросов: %d, прогонов: %d, с эталоном: %d",
+             len(cases), args.repeat,
+             sum(1 for c in cases if c["reference"]))
 
     if not args.kb.is_file():
         log.error("Не найдена база знаний: %s", args.kb)
@@ -623,8 +663,8 @@ def main() -> int:
 
     meta = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "questions_file": str(args.questions.name),
-        "answers_file": str(args.answers.name),
+        "cases_dir": str(args.cases.name),
+        "case_files": [c["file"] for c in cases],
         "repeat": args.repeat,
         "judge_model": JUDGE_MODEL if judge.ready else None,
         "kb": str(args.kb.name),
@@ -632,7 +672,7 @@ def main() -> int:
     totals = [r.get("elapsed_ms", 0) for r in runs[0].values()]
     meta["elapsed_avg_s"] = round(statistics.mean(totals) / 1000, 1) if totals else None
 
-    report = build_report(runs, questions, references, judge, meta)
+    report = build_report(runs, questions, references, judge, meta, notes)
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "report.json").write_text(
