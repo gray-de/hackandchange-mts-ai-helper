@@ -27,11 +27,11 @@ class Settings(BaseSettings):
     # Сколько ответов консультанта считается одновременно (остальные ждут в очереди)
     engine_workers: int = Field(default=4, ge=1, le=8)
     # Сколько ждём ответ консультанта, секунды (у ядра свои таймауты httpx и повторы)
-    engine_timeout_s: float = Field(default=60.0, gt=0)
+    engine_timeout_s: float = Field(default=180.0, gt=0)
     # Сколько последних реплик видит консультант (спецификация: для веба 12)
     max_history_messages: int = Field(default=12, ge=1)
     # Сколько ждём LLM при составлении резюме заявки, секунды
-    summary_timeout_s: float = Field(default=20.0, gt=0)
+    summary_timeout_s: float = Field(default=300.0, gt=0)
 
     # Человекочитаемый список заявок (спецификация, раздел 12). Пусто = не писать.
     leads_txt_path: str = "data/leads.txt"

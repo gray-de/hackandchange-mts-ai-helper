@@ -44,7 +44,8 @@ def clean_content(content: str) -> str:
 
 class LLMClient:
     def __init__(self, cfg: Config):
-        import httpx  # импорт здесь, чтобы остальные модули работали без httpx (офлайн-тесты)
+        # импорт здесь, чтобы остальные модули работали без httpx (офлайн-тесты)
+        import httpx
 
         self._httpx = httpx
         self.cfg = cfg
@@ -86,9 +87,13 @@ class LLMClient:
         use_extra = bool(self.cfg.llm_extra_body)
         text = ""
         for _ in range(3):
-            text, finish, usage = self._chat_once(messages, tokens, temperature, use_extra)
+            text, finish, usage = self._chat_once(
+                messages, tokens, temperature, use_extra)
+            log.info(
+                f"LLM ответ: finish={finish}, usage={usage}, tokens={tokens}, text_len={len(text)}")
             usage_total["prompt"] += int(usage.get("prompt_tokens", 0) or 0)
-            usage_total["completion"] += int(usage.get("completion_tokens", 0) or 0)
+            usage_total["completion"] += int(
+                usage.get("completion_tokens", 0) or 0)
             if finish == "length" or not text:
                 if tokens >= MAX_TOKENS_CAP:
                     break
@@ -124,10 +129,13 @@ class LLMClient:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), EMB_BATCH):
             batch = texts[start:start + EMB_BATCH]
-            data = self._post("/embeddings", {"model": self.cfg.emb_model, "input": batch})
-            items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
+            data = self._post(
+                "/embeddings", {"model": self.cfg.emb_model, "input": batch})
+            items = sorted(data.get("data") or [],
+                           key=lambda item: item.get("index", 0))
             if len(items) != len(batch):
-                raise LLMError("число эмбеддингов не совпадает с числом текстов")
+                raise LLMError(
+                    "число эмбеддингов не совпадает с числом текстов")
             vectors.extend(item["embedding"] for item in items)
         arr = np.asarray(vectors, dtype=np.float32)
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
@@ -152,7 +160,8 @@ class LLMClient:
         )
         results = data.get("results") or data.get("data") or []
         pairs = [
-            (int(item["index"]), float(item.get("relevance_score", item.get("score", 0.0))))
+            (int(item["index"]), float(
+                item.get("relevance_score", item.get("score", 0.0))))
             for item in results
         ]
         return sorted(pairs, key=lambda pair: -pair[1])
