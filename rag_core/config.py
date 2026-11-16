@@ -81,7 +81,7 @@ class Config:
     # Поиск и генерация
     top_k: int = 30
     reranker_top_n: int = 6
-    max_tokens: int = 1024
+    max_tokens: int = 2048
     temperature: float = 0.1
     max_workers: int = 4
     max_history: int = 0          # 0 = вся история; для веба 12
@@ -116,7 +116,7 @@ class Config:
             cache_dir=_text("CACHE_DIR", default=str(HERE / "cache")),
             top_k=_int("TOP_K", 30),
             reranker_top_n=_int("RERANKER_TOP_N", 6),
-            max_tokens=_int("MAX_TOKENS", 1024),
+            max_tokens=_int("MAX_TOKENS", 2048),
             temperature=_float("TEMPERATURE", 0.1) or 0.0,
             max_workers=_int("MAX_WORKERS", 4),
             max_history=_int("MAX_HISTORY", 0),

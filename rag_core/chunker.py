@@ -33,6 +33,13 @@ RULE_TITLES = (
 PRODUCT_BY_PREFIX = {
     "00": "reference",
     "10": "energy",
+    "11": "energy",
+    "12": "energy",
+    "13": "energy",
+    "14": "energy",
+    "15": "energy",
+    "16": "energy",
+    "17": "energy",
     "20": "general",
     "21": "orem",
     "22": "askue",

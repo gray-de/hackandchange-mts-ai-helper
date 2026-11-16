@@ -60,3 +60,12 @@ eval/history.md
 eval/*_local.py
 eval/.env
 eval/__pycache__/
+
+.gitignore
+
+/rag_core_correct1
+/rag_core_correct2
+/rag_core_correct3
+/rag_core_correct4
+/rag_core_correct5
+/rag_core_origin

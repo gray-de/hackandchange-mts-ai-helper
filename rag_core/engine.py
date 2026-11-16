@@ -106,13 +106,19 @@ class Engine:
             max_rerank=found.max_rerank,
             t_low=self.cfg.t_low,
         )
+        # Вопрос вне темы (пункт 8 KNOWN_ISSUES.md): найденные фрагменты и правила
+        # продуктов не передаём, чтобы модель не начала отвечать на чужой вопрос
+        # по случайным совпадениям («вечером» -> суточные показания).
+        off_topic = decision.reason == "вопрос вне темы"
+        context_fragments = [] if off_topic else fragments
+        context_products = [] if off_topic else found.products[:2]
         rules_text, fragments_text, used_ids = prompts.assemble_context(
-            [txt for p in found.products[:2] for txt in self.rules.get(p, [])],
-            fragments,
+            [txt for p in context_products for txt in self.rules.get(p, [])],
+            context_fragments,
         )
         user_message = prompts.build_user_message(
             decision.mode, rules_text, fragments_text,
-            prompts.format_dialog(history), decision.missing_slots,
+            prompts.format_dialog(history), decision.missing_slots, decision.hint,
         )
         messages_for_llm = [
             {"role": "system", "content": prompts.SYSTEM_PROMPT},
@@ -129,7 +135,11 @@ class Engine:
                                timings, {}, history, debug, {})
         timings["generation"] = _ms(t0)
 
-        sources_values = guard.source_values(rules_text + "\n" + fragments_text + "\n" + user_text)
+        # Числа в ответе подтверждаем только найденными фрагментами и диалогом: судья
+        # сверяет ответ с кусками базы, а то, что взято из правил продукта, считает
+        # неподтверждённым (отчёты за 16.11.2026 и 17.11.2026, вопросы 21 и 08 —
+        # диапазон 15-500 кВт и «точность выше 95%»).
+        sources_values = guard.source_pairs(fragments_text + "\n" + user_text)
 
         def fix(answer: str, bad: list[float]) -> str:
             text, _ = self.llm.chat(
@@ -138,7 +148,9 @@ class Engine:
             )
             return text
 
-        text, flags = guard.check(raw, sources_values, self.cfg, fix)
+        text, flags = guard.check(raw, sources_values, self.cfg, fix,
+                                  mode=decision.mode,
+                                  price=gate.is_price_request(user_text))
         timings["total"] = _ms(started)
 
         sources = [

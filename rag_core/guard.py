@@ -1,6 +1,7 @@
 """Пост-проверка ответа (спецификация, раздел 8, G1-G5, и R9 - запрещённые имена).
 
-G1. Числа (от 10 или с единицами измерения) должны быть в базе или в диалоге.
+G1. Число с единицей подтверждается парой «значение + единица» из базы или диалога;
+    число без единицы - значением, и только от 10. Так «6 млн» не подтверждает «6 лет».
     Если нет - один исправляющий вызов модели; если и после него нет - предложение с числом удаляется.
 G2. Убираем имена файлов, маркеры [n], слово «фрагмент».
 R9. Блоклист из файла blocklist.txt: бренды, подрядчики, клиенты и внутренние термины.
@@ -8,6 +9,8 @@ R9. Блоклист из файла blocklist.txt: бренды, подрядч
 G3. Длина больше 170 слов - только запись в лог.
 G4. Пустой ответ - запасной текст.
 G5. Переводы строк заменяются пробелом (это делает solution.py при записи CSV).
+G6. Вопрос о цене (или режим HANDOFF): суммы и расценки из ответа убираем -
+     цену называет специалист (пункт 10 KNOWN_ISSUES.md).
 """
 from __future__ import annotations
 
@@ -28,14 +31,58 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 FILE_RE = re.compile(r"\b[\w\-]+\.(?:md|txt|csv|zip|docx|pdf)\b", re.I)
 MARK_RE = re.compile(r"\[\d+\]")
 FRAGMENT_WORD_RE = re.compile(r"\bфрагмент\w*", re.I)
+# Единицы измерения. Проверяем не число само по себе, а пару «число + единица»:
+# иначе «6 млн рублей» в диалоге подтверждало «окупаемость 6 лет» (пункт 3
+# KNOWN_ISSUES.md). Падежи («года», «месяцев», «процентов») и формы
+# («%»/«процент») приводим к одной канонической единице.
+UNIT_WORDS = (
+    r"%|₽|руб(?:\.)?(?:л\w*)?|миллион\w*|млн|тысяч\w*|тыс\.?"
+    r"|кВт\s*[·•]\s*ч|кВтч|МВт\s*[·•]\s*ч|МВтч"
+    r"|кВт|КВт|квт|МВт|мвт|Ватт\w*|Вт"
+    r"|лет|год\w*|месяц\w*|процент\w*"
+    r"|час\w*|сутк\w*|дн\w*|недел\w*"
+    r"|м\s*2|м²|квадрат\w*|шт\w*|штук\w*"
+)
 NUMBER_RE = re.compile(
-    r"(?<![\w.,])(\d{1,3}(?:[  ]\d{3})+|\d+)(?:[.,](\d+))?"
-    r"(?:\s*(%|кВт·ч|кВтч|квт|мвт|кВт|МВт|лет|год|руб|млн|тыс|Вт)(?![а-яa-z]))?",
+    rf"(?<![\w.,])(\d{{1,3}}(?:[ \xa0]\d{{3}})+|\d+)(?:[.,](\d+))?\s*({UNIT_WORDS})?",
     re.I,
+)
+# Канонические единицы; порядок важен — составные идут раньше простых.
+UNIT_CANON = (
+    (re.compile(r"%|процент", re.I), "процент"),
+    (re.compile(r"₽|руб", re.I), "руб"),
+    (re.compile(r"млн|миллион", re.I), "млн"),
+    (re.compile(r"тысяч|тыс", re.I), "тыс"),
+    (re.compile(r"квт\s*[·•]\s*ч|квтч", re.I), "квтч"),
+    (re.compile(r"мвт\s*[·•]\s*ч|мвтч", re.I), "мвтч"),
+    (re.compile(r"квт", re.I), "квт"),
+    (re.compile(r"мвт", re.I), "мвт"),
+    (re.compile(r"ватт|^вт$", re.I), "вт"),
+    (re.compile(r"лет|год", re.I), "год"),
+    (re.compile(r"месяц", re.I), "месяц"),
+    (re.compile(r"час", re.I), "час"),
+    (re.compile(r"сутк", re.I), "сутки"),
+    (re.compile(r"дн", re.I), "дни"),
+    (re.compile(r"недел", re.I), "неделя"),
+    (re.compile(r"м\s*2|м²|квадрат", re.I), "м2"),
+    (re.compile(r"шт|штук", re.I), "шт"),
 )
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 WORD_LIMIT = 170
 DROP = None   # признак «удалить предложение целиком»
+
+# G6: цена в ответе. Число вместе с деньгами или расценкой за мощность убираем
+# (вместе со словами «примерно», «от», «в год»), чтобы реплика не рассыпалась.
+PRICE_SPAN_RE = re.compile(
+    r"(?<![\w.,])(?:примерно|около|приблизительно|порядка|свыше|от|до)?\s*"
+    r"\d[\d\s ]*"
+    r"(?:(?:\s*(?:млн|тыс\.?)\s*)?(?:руб(?:лей|ля|ль|ли)?|₽)"
+    r"|(?:\s*(?:млн|тыс\.?)\s*)?за\s+(?:кило)?ватт)"
+    r"(?:\s*[.,/]*\s*(?:за\s+)?(?:кило)?ватт"
+    r"|\s*[.,]*\s*в\s+(?:год|месяц|неделю|сутки))?",
+    re.I,
+)
+PRICE_LEFTOVER_RE = re.compile(r"\bруб(?:л\w*)?\b|₽|\bза\s+(?:кило)?ватт\b", re.I)
 
 # Заголовок раздела блоклиста -> замена по умолчанию для терминов из раздела.
 CATEGORY_REPLACEMENTS = [
@@ -53,26 +100,79 @@ class BlockTerm:
     replacement: str | None   # None = удалить предложение
 
 
-def _numbers(text: str) -> list[tuple[float, bool]]:
-    """Пары (значение, есть_ли_единица) для всех чисел в тексте."""
+def _canon_unit(raw: str | None) -> str | None:
+    """Приводит единицу к каноническому виду: «года» и «лет» -> «год»."""
+    if not raw:
+        return None
+    for pattern, name in UNIT_CANON:
+        if pattern.search(raw):
+            return name
+    return raw.lower()
+
+
+def _numbers(text: str) -> list[tuple[float, str | None]]:
+    """Пары (значение, единица) для всех чисел текста."""
     found = []
     for m in NUMBER_RE.finditer(text):
-        integer = m.group(1).replace(" ", "").replace(" ", "")
+        integer = m.group(1).replace(" ", "").replace("\xa0", "")
         fraction = m.group(2)
         value = float(f"{integer}.{fraction}") if fraction else float(integer)
-        found.append((value, bool(m.group(3))))
+        found.append((value, _canon_unit(m.group(3))))
     return found
 
 
+def source_pairs(text: str) -> set[tuple[float, str | None]]:
+    """Пары «число + единица» из базы и диалога — по ним проверяем ответ."""
+    return set(_numbers(text))
+
+
 def source_values(text: str) -> set[float]:
-    """Все числа из базы и диалога, чтобы сравнивать с ответом."""
+    """Все значения из базы и диалога (для чисел без единицы)."""
     return {value for value, _ in _numbers(text)}
 
 
-def unsupported_numbers(answer: str, sources: set[float]) -> list[float]:
-    bad = []
-    for value, has_unit in _numbers(answer):
-        if (value >= 10 or has_unit) and value not in sources and value not in bad:
+def _derived_values(sources: set[tuple[float, str | None]]) -> set[float]:
+    """Числа, которые получаются делением двух величин с одной единицей.
+
+    Нужны для честного расчёта: «вложения 12 млн, экономия 1,5 млн» ->
+    «окупаемость 8 лет» (пункт 3 KNOWN_ISSUES.md).
+    """
+    by_unit: dict[str, list[float]] = {}
+    for value, unit in sources:
+        if unit:
+            by_unit.setdefault(unit, []).append(value)
+    derived: set[float] = set()
+    for values in by_unit.values():
+        for a in values:
+            for b in values:
+                if a > 0 and b > 0:
+                    derived.add(round(a / b, 2))
+    return derived
+
+
+def unsupported_numbers(answer: str,
+                        sources: set[tuple[float, str | None]]) -> list[float]:
+    """Числа ответа, которых нет в базе и диалоге.
+
+    Число с единицей подтверждается парой «значение + единица»: «6 млн» не
+    подтверждает «6 лет». Число без единицы проверяем только от 10 — иначе
+    пришлось бы требовать подтверждения для «3 приборов».
+    """
+    values_only = {value for value, _ in sources}
+    units = {unit for _, unit in sources if unit}
+    derived = _derived_values(sources)
+    bad: list[float] = []
+    for value, unit in _numbers(answer):
+        if unit is None:
+            if value >= 10 and value not in values_only and value not in derived \
+                    and value not in bad:
+                bad.append(value)
+            continue
+        if (value, unit) in sources:
+            continue
+        if value in derived and unit in units:
+            continue
+        if value not in bad:
             bad.append(value)
     return bad
 
@@ -161,10 +261,17 @@ def apply_blocklist(text: str, terms) -> tuple[str, list[str]]:
 
 # ---------- основная проверка ----------
 
-def check(answer: str, sources: set[float], cfg: Config,
-          fix: Callable[[str, list[float]], str] | None) -> tuple[str, dict]:
-    """Проверяет ответ. Возвращает (текст, флаги для отладки)."""
-    flags: dict = {"fixed": False, "dropped": 0, "words": 0, "blocked": []}
+def check(answer: str, sources: set[tuple[float, str | None]], cfg: Config,
+          fix: Callable[[str, list[float]], str] | None,
+          mode: str = "", price: bool = False) -> tuple[str, dict]:
+    """Проверяет ответ. Возвращает (текст, флаги для отладки).
+
+    `sources` - пары «число + единица» из базы и диалога.
+    `mode` - режим из gate.decide, `price` - вопрос просит цену. В этих
+    случаях суммы и расценки из ответа убираем (G6): цену называет специалист.
+    """
+    flags: dict = {"fixed": False, "dropped": 0, "words": 0, "blocked": [],
+                   "price_scrubbed": False}
     text = clean(answer)
     if not text:
         flags["empty"] = True
@@ -191,6 +298,13 @@ def check(answer: str, sources: set[float], cfg: Config,
         terms = _load_terms(cfg.blocklist_path, tuple(cfg.blocklist))
         text, blocked = apply_blocklist(text, terms)   # R9
         flags["blocked"] = blocked
+
+        if price or mode == "HANDOFF":                 # G6
+            scrubbed = PRICE_SPAN_RE.sub("", text)
+            scrubbed = PRICE_LEFTOVER_RE.sub("", scrubbed)
+            if scrubbed != text:
+                flags["price_scrubbed"] = True
+            text = scrubbed
         text = clean(text)
 
     if not text.strip():                               # G4
